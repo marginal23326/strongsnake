@@ -15,6 +15,12 @@ Each variant below rewrites one piece of the eval in crates/snake-ai/src/heurist
                  sets the panic curve). The engine has the term for my snake only. Symmetric in what it counts, but it changes play:
                  the search will steer to keep the enemy away from food. One extra food scan when its flood found none.
 
+  food_cap_<N>   the food race (who reaches food sooner) counts at most N turns of lead either way instead of 6.
+  food_race_<P>  the food race term at P percent of the engine's weight.
+  food_terr_<P>  the term for food cells each snake reaches first (my food minus the enemy's, weight 3 units a cell) at P percent.
+                 All three are for scans on top of en_pull: the arena says denying the enemy food is where the strength is, and these
+                 are the other food terms that decide it. Symmetric, no cost, they change play.
+
   no_cramp       the room term is removed (undoes the cramp commit; arena: it is worth about +20 Elo).
   cramp_scale_<P>  the room term's weight at P percent of the engine's (cramp_scale_50 half, cramp_scale_200 double).
   en_len_<P>     the enemy's length counts against me at P percent of what mine counts for me (the engine counts only mine). With en_pull
@@ -30,6 +36,9 @@ Every replacement fails loudly if the text it expects is not in the file (the ev
 import re
 import sys
 
+FOOD_CAP_OLD = "const FOOD_RACE_CAP: i32 = 6;\n"
+FOOD_RACE_LINE = "        score += (theirs - mine).clamp(-FOOD_RACE_CAP, FOOD_RACE_CAP) * unit;\n"
+FOOD_TERR_LINE = "    score += (voronoi.my_food - voronoi.enemy_food) * unit * 3;\n"
 FOOD_USE = "        score -= (closest_dist as f64 * panic_value(&scores.food, buffer)) as i32;\n"
 
 CRAMP_THRESH_OLD = "const CRAMP_THRESHOLD: f64 = 1.3;\n"
@@ -84,6 +93,14 @@ def apply_text(text, path, variants):
         elif v.startswith("en_len_") and v[len("en_len_"):].isdigit():
             q = int(v[len("en_len_"):])
             pairs = [(LENGTH_OLD, f"    let mut score = ((me.body.len() as f64 - enemy.body.len() as f64 * {q}.0 / 100.0) * scores.length as f64) as i32;\n")]
+        elif v.startswith("food_cap_") and v[len("food_cap_"):].isdigit():
+            pairs = [(FOOD_CAP_OLD, f"const FOOD_RACE_CAP: i32 = {int(v[len('food_cap_'):])};\n")]
+        elif v.startswith("food_race_") and v[len("food_race_"):].isdigit():
+            pairs = [(FOOD_RACE_LINE, "        score += (((theirs - mine).clamp(-FOOD_RACE_CAP, FOOD_RACE_CAP) * unit) as f64 * "
+                      f"{int(v[len('food_race_'):])}.0 / 100.0) as i32;\n")]
+        elif v.startswith("food_terr_") and v[len("food_terr_"):].isdigit():
+            pairs = [(FOOD_TERR_LINE, "    score += (((voronoi.my_food - voronoi.enemy_food) * unit * 3) as f64 * "
+                      f"{int(v[len('food_terr_'):])}.0 / 100.0) as i32;\n")]
         elif v == "no_cramp":
             pairs = [(CRAMP_USE, "")]
         elif v.startswith("cramp_scale_") and v[len("cramp_scale_"):].isdigit():
