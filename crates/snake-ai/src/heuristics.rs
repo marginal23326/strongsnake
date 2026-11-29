@@ -11,6 +11,11 @@ const CRAMP_THRESHOLD: f64 = 1.3;
 /// Territory cells per unit of shortfall below `CRAMP_THRESHOLD`.
 const CRAMP_WEIGHT: f64 = 100.0;
 
+/// The food pull on the enemy's side, in percent of the one on mine. A hungry enemy far from food is good for me, and keeping it from
+/// food builds the length lead that wins the endgame. Arena (equal depth 6, both boards): +7.2 Elo at 100, +7.5 at 150, +8.2 at 200, nothing
+/// at 300. Above 100 the eval is no longer exactly antisymmetric (`harness asym` shows it).
+const EN_PULL_PERCENT: f64 = 150.0;
+
 /// Most turns of lead the food race counts either way, and the turn count standing for a flood that never reaches food.
 const FOOD_RACE_CAP: i32 = 6;
 const FOOD_RACE_NEVER: i32 = 20;
@@ -132,6 +137,21 @@ fn evaluate_inner<const W: usize, const N: usize>(grid: &mut Grid<W, N>, me: &Ag
         let closest_dist = if voronoi.my_food_turn > 0 { voronoi.my_food_turn } else { closest_dist };
         let buffer = me.health - closest_dist;
         score -= (closest_dist as f64 * panic_value(&scores.food, buffer)) as i32;
+
+        // The same pull from the enemy's side: its flood's first food turn, else the straight line from its head.
+        let enemy_dist = if voronoi.en_food_turn > 0 {
+            voronoi.en_food_turn
+        } else {
+            let mut closest = i32::MAX;
+            let mut food = grid.food;
+            while let Some(idx) = food.pop_first() {
+                let cell = Point { x: (idx as i32) % grid.width, y: (idx as i32) / grid.width };
+                closest = closest.min(manhattan(enemy_head, cell));
+            }
+            closest
+        };
+        let enemy_buffer = enemy.health - enemy_dist;
+        score += (enemy_dist as f64 * panic_value(&scores.food, enemy_buffer) * EN_PULL_PERCENT / 100.0) as i32;
 
         // Food race: each turn sooner than the enemy my flood first reaches a food cell is worth a territory cell.
         let mine = if voronoi.my_food_turn > 0 { voronoi.my_food_turn } else { FOOD_RACE_NEVER };
