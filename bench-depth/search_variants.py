@@ -12,6 +12,11 @@
               that clash; the extension plays that one more turn, up to the same extension cap as today. Slower (about +27% time at
               depth 4): bench it at equal time (depth_cand 5 against depth_base 6 is a first guess), and at equal depth for the raw effect.
 
+Cheaper forms of contact_ext (D = the head distance, 2 is the one that matters):
+  contact_cap_<D>_<K>  only while the line has spent fewer than K extensions (contact_cap_2_1: at most one contact ply per line).
+  contact_dense_<D>    only in the long-snake endgames the extension already runs in (both snakes 16 or longer).
+  contact_short_<D>    only when my snake is not longer than the enemy's, i.e. when I would not win the clash.
+
 Every replacement fails loudly if the text it expects is not in the file (the engine moved on)."""
 import os
 import sys
@@ -73,8 +78,34 @@ def contact_edits(d):
     return ("search.rs", [(CONTACT_OLD, f"    if manhattan(me.body.head(), enemy.body.head()) <= {d} {{\n        return true;\n    }}\n" + CONTACT_OLD)])
 
 
+SIG_OLD = "fn should_extend_leaf<const W: usize, const N: usize>(grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState) -> bool"
+CALL_OLD = "should_extend_leaf(grid, me, enemy)"
+HEADS = "manhattan(me.body.head(), enemy.body.head())"
+
+
+def cheap_edits(variant):
+    """contact_cap_<D>_<K>, contact_dense_<D>, contact_short_<D>, or None."""
+    parts = variant.split("_")
+    if parts[0] != "contact" or not all(p.isdigit() for p in parts[2:]) or len(parts) < 3:
+        return None
+    kind, nums = parts[1], [int(p) for p in parts[2:]]
+    if kind == "cap" and len(nums) == 2:
+        d, k = nums
+        return ("search.rs", [
+            (SIG_OLD, SIG_OLD.replace("enemy: &AgentState)", "enemy: &AgentState, q_depth: usize)")),
+            (CALL_OLD, "should_extend_leaf(grid, me, enemy, q_depth)"),
+            (CONTACT_OLD, f"    if q_depth < {k} && {HEADS} <= {d} {{\n        return true;\n    }}\n" + CONTACT_OLD)])
+    if kind == "dense" and len(nums) == 1:
+        return ("search.rs", [(CONTACT_OLD, CONTACT_OLD + f"    if {HEADS} <= {nums[0]} {{\n        return true;\n    }}\n")])
+    if kind == "short" and len(nums) == 1:
+        return ("search.rs", [(CONTACT_OLD, f"    if me.body.len() <= enemy.body.len() && {HEADS} <= {nums[0]} {{\n        return true;\n    }}\n" + CONTACT_OLD)])
+    return None
+
+
 def apply(src_dir, variant):
-    if variant.startswith("contact_ext_") and variant[len("contact_ext_"):].isdigit():
+    if cheap_edits(variant):
+        name, edits = cheap_edits(variant)
+    elif variant.startswith("contact_ext_") and variant[len("contact_ext_"):].isdigit():
         name, edits = contact_edits(int(variant[len("contact_ext_"):]))
     elif variant not in VARIANTS:
         sys.exit(f"unknown search variant: {variant}")
