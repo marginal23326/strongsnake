@@ -7,6 +7,11 @@
               does not land next to the enemy head) is probed one turn short with a zero window and dropped if the probe
               fails low, otherwise searched as before. About 0.94x nodes, root move differs in about 2.7% of positions.
 
+  contact_ext_<D>  the leaf extension also runs, in any position (not only the long-snake endgames), when the two heads are at most D
+              steps apart (Manhattan). At D=2 the heads can meet on the very next move, and the static score cannot see who wins
+              that clash; the extension plays that one more turn, up to the same extension cap as today. Slower (about +27% time at
+              depth 4): bench it at equal time (depth_cand 5 against depth_base 6 is a first guess), and at equal depth for the raw effect.
+
 Every replacement fails loudly if the text it expects is not in the file (the engine moved on)."""
 import os
 import sys
@@ -61,10 +66,20 @@ const LMR_REDUCTION: usize = 1;
 VARIANTS = {"lmr_mild": LMR_EDITS}
 
 
+CONTACT_OLD = "    if !is_dense_tail_race(me.body.len(), enemy.body.len()) {\n        return false;\n    }\n"
+
+
+def contact_edits(d):
+    return ("search.rs", [(CONTACT_OLD, f"    if manhattan(me.body.head(), enemy.body.head()) <= {d} {{\n        return true;\n    }}\n" + CONTACT_OLD)])
+
+
 def apply(src_dir, variant):
-    if variant not in VARIANTS:
+    if variant.startswith("contact_ext_") and variant[len("contact_ext_"):].isdigit():
+        name, edits = contact_edits(int(variant[len("contact_ext_"):]))
+    elif variant not in VARIANTS:
         sys.exit(f"unknown search variant: {variant}")
-    name, edits = VARIANTS[variant]
+    else:
+        name, edits = VARIANTS[variant]
     path = os.path.join(src_dir, name)
     text = open(path).read()
     for old, new in edits:
