@@ -17,6 +17,12 @@ Cheaper forms of contact_ext (D = the head distance, 2 is the one that matters):
   contact_dense_<D>    only in the long-snake endgames the extension already runs in (both snakes 16 or longer).
   contact_short_<D>    only when my snake is not longer than the enemy's, i.e. when I would not win the clash.
 
+One-ply tactical extensions in any position (equal-time results: the first extension ply is the one that pays; contact_cap_2_1 +6.0):
+  forced_cap_<K>   while the line has spent fewer than K extensions, a leaf where either snake has at most one safe move is
+                   played one more turn (today that only happens in the long-snake endgames, and with two safe moves).
+  tactical_<D>_<K> both of the above in one: heads within D steps, or a snake with at most one safe move, while fewer than K
+                   extensions are spent. Not combinable with the contact_* variants (they rewrite the same function head).
+
 Every replacement fails loudly if the text it expects is not in the file (the engine moved on)."""
 import os
 import sys
@@ -83,6 +89,24 @@ CALL_OLD = "should_extend_leaf(grid, me, enemy)"
 HEADS = "manhattan(me.body.head(), enemy.body.head())"
 
 
+def forced_edits(variant):
+    """forced_cap_<K> and tactical_<D>_<K>, or None."""
+    parts = variant.split("_")
+    if parts[0] == "forced" and len(parts) == 3 and parts[1] == "cap" and parts[2].isdigit():
+        d, k = None, int(parts[2])
+    elif parts[0] == "tactical" and len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+        d, k = int(parts[1]), int(parts[2])
+    else:
+        return None
+    cond = "get_safe_neighbors(grid, me, enemy).count <= 1 || get_safe_neighbors(grid, enemy, me).count <= 1"
+    if d is not None:
+        cond = f"{HEADS} <= {d} || " + cond
+    return ("search.rs", [
+        (SIG_OLD, SIG_OLD.replace("enemy: &AgentState)", "enemy: &AgentState, q_depth: usize)")),
+        (CALL_OLD, "should_extend_leaf(grid, me, enemy, q_depth)"),
+        (CONTACT_OLD, f"    if q_depth < {k} && ({cond}) {{\n        return true;\n    }}\n" + CONTACT_OLD)])
+
+
 def cheap_edits(variant):
     """contact_cap_<D>_<K>, contact_dense_<D>, contact_short_<D>, or None."""
     parts = variant.split("_")
@@ -103,7 +127,9 @@ def cheap_edits(variant):
 
 
 def apply(src_dir, variant):
-    if cheap_edits(variant):
+    if forced_edits(variant):
+        name, edits = forced_edits(variant)
+    elif cheap_edits(variant):
         name, edits = cheap_edits(variant)
     elif variant.startswith("contact_ext_") and variant[len("contact_ext_"):].isdigit():
         name, edits = contact_edits(int(variant[len("contact_ext_"):]))

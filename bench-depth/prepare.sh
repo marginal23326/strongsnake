@@ -27,6 +27,7 @@
 #   lmr_mild     mild late-move reductions (bench-depth/search_variants.py explains it)
 #   contact_ext_<D>  the leaf extension also runs, in any position, when the heads are at most D steps apart (search_variants.py); slower: bench at equal time
 #   contact_cap_<D>_<K>, contact_dense_<D>, contact_short_<D>  cheaper forms of contact_ext (search_variants.py); bench at equal time
+#   forced_cap_<K>, tactical_<D>_<K>  one-ply extensions in any position for a snake with one safe move (and heads within D steps); bench at equal time
 #   patch        bench-depth/candidate.patch applied (a diff against the repo root; the file is not shipped)
 #
 # Variants combine with `+`: `qext_5+no_hopeful` is the extension cap 5 with the hopeful-move step off.
@@ -88,7 +89,7 @@ apply_variant() { # dir variant
         python3 weight_variants.py "$d/crates/snake-ai/src/config.rs" "${kv%%=*}" "${kv#*=}" set
       done ;;
     food_fade_*|en_pull_*|no_cramp|cramp_scale_*|cramp_c_*|cramp_sq_*) python3 eval_variants.py "$d/crates/snake-ai/src/heuristics.rs" "$2" ;;
-    lmr_mild|contact_ext_*|contact_cap_*|contact_dense_*|contact_short_*) python3 search_variants.py "$d/crates/snake-ai/src" "$2" ;;
+    lmr_mild|contact_ext_*|contact_cap_*|contact_dense_*|contact_short_*|forced_cap_*|tactical_*) python3 search_variants.py "$d/crates/snake-ai/src" "$2" ;;
     *) echo "unknown variant: $2" >&2; exit 1 ;;
   esac
 }
