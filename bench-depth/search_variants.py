@@ -23,6 +23,10 @@ One-ply tactical extensions in any position (equal-time results: the first exten
   tactical_<D>_<K> both of the above in one: heads within D steps, or a snake with at most one safe move, while fewer than K
                    extensions are spent. Not combinable with the contact_* variants (they rewrite the same function head).
 
+  contact_eat_<D>_<K>  contact_cap_<D>_<K> plus: a leaf where either head has a food cell next to it is also played one more turn
+                   (an eat changes length, health and the territory split, none of which the static score sees coming).
+                   Compare against contact_cap_2_1, not against none.
+
 Every replacement fails loudly if the text it expects is not in the file (the engine moved on)."""
 import os
 import sys
@@ -107,6 +111,22 @@ def forced_edits(variant):
         (CONTACT_OLD, f"    if q_depth < {k} && ({cond}) {{\n        return true;\n    }}\n" + CONTACT_OLD)])
 
 
+def eat_edits(variant):
+    parts = variant.split("_")
+    if not (len(parts) == 4 and parts[0] == "contact" and parts[1] == "eat" and parts[2].isdigit() and parts[3].isdigit()):
+        return None
+    d, k = int(parts[2]), int(parts[3])
+    adj = ("let adj_food = |h: Point| DIRECTIONS.iter().any(|&(dx, dy, _, _)| {\n"
+           "        let (x, y) = (h.x + dx, h.y + dy);\n"
+           "        x >= 0 && y >= 0 && x < grid.width && y < grid.height && grid.food.get(grid.idx(x, y))\n"
+           "    });\n")
+    return ("search.rs", [
+        (SIG_OLD, SIG_OLD.replace("enemy: &AgentState)", "enemy: &AgentState, q_depth: usize)")),
+        (CALL_OLD, "should_extend_leaf(grid, me, enemy, q_depth)"),
+        (CONTACT_OLD, "    " + adj +
+         f"    if q_depth < {k} && ({HEADS} <= {d} || adj_food(me.body.head()) || adj_food(enemy.body.head())) {{\n        return true;\n    }}\n" + CONTACT_OLD)])
+
+
 def cheap_edits(variant):
     """contact_cap_<D>_<K>, contact_dense_<D>, contact_short_<D>, or None."""
     parts = variant.split("_")
@@ -127,7 +147,9 @@ def cheap_edits(variant):
 
 
 def apply(src_dir, variant):
-    if forced_edits(variant):
+    if eat_edits(variant):
+        name, edits = eat_edits(variant)
+    elif forced_edits(variant):
         name, edits = forced_edits(variant)
     elif cheap_edits(variant):
         name, edits = cheap_edits(variant)
