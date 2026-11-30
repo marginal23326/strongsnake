@@ -12,6 +12,13 @@ use crate::{
 };
 
 const QUIESCENCE_MAX_EXTENSIONS: usize = 5;
+/// Heads this close (Manhattan) at a leaf can meet on the very next move, a clash the static score cannot judge. Both snakes
+/// move every turn, so the distance keeps its parity: in these games it is always even, and 2 is the one that matters (3 plays
+/// exactly like 2). A wider reach (4) and more than one extension ply (2) both lost at equal time.
+const CONTACT_DISTANCE: i32 = 2;
+/// A contact leaf is played one more turn only as the first extension of a line (the long-snake endgame extension below
+/// still runs up to `QUIESCENCE_MAX_EXTENSIONS`); at equal time that was +6 Elo, and the same in any position.
+const CONTACT_MAX_EXTENSIONS: usize = 1;
 const SCORE_MIN: i32 = -2_000_000_000;
 const SCORE_MAX: i32 = 2_000_000_000;
 const PV_MAX_TURNS: usize = 32;
@@ -190,8 +197,12 @@ fn manhattan(a: Point, b: Point) -> i32 {
     (a.x - b.x).abs() + (a.y - b.y).abs()
 }
 
-fn should_extend_leaf<const W: usize, const N: usize>(grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState) -> bool
+fn should_extend_leaf<const W: usize, const N: usize>(grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState, q_depth: usize) -> bool
 {
+    if q_depth < CONTACT_MAX_EXTENSIONS && manhattan(me.body.head(), enemy.body.head()) <= CONTACT_DISTANCE {
+        return true;
+    }
+
     if !is_dense_tail_race(me.body.len(), enemy.body.len()) {
         return false;
     }
@@ -721,7 +732,7 @@ pub fn search<const W: usize, const N: usize>(
     }
 
     if depth == 0 {
-        if ctx.root_depth >= 2 && q_depth < QUIESCENCE_MAX_EXTENSIONS && should_extend_leaf(grid, me, enemy) {
+        if ctx.root_depth >= 2 && q_depth < QUIESCENCE_MAX_EXTENSIONS && should_extend_leaf(grid, me, enemy, q_depth) {
             return search(
                 grid,
                 me,
