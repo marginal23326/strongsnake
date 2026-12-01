@@ -27,6 +27,18 @@ One-ply tactical extensions in any position (equal-time results: the first exten
                    (an eat changes length, health and the territory split, none of which the static score sees coming).
                    Compare against contact_cap_2_1, not against none.
 
+Move ordering and root window. These change the order the search visits moves, or the root window, not what it evaluates; judge them by
+`harness cost` (nodes, and the share of root moves that change) before any arena run. Measured on the landed engine at depth 6: the
+history is what orders the moves (without it +63% nodes), the first move cuts in about 91% of the nodes that cut, and the food and
+centre tie-breaks are worth under 1%, so the headroom here is small.
+  ord_clash     per move of mine, the enemy reply onto the same cell is tried first when it beats me (a head-on I do not win) and
+                last when I beat it. Same moves, -3% nodes.
+  hist_malus    at a cutoff, the moves of mine tried before the cutting move lose the history the cutting move gains. -4% nodes.
+                ord_clash+hist_malus together: -7% nodes and time on 11x11 and 16x9, root move changes in 0.00% of positions.
+  aspire_<K>    from depth 2 the root is searched with a window of +-K*1000 around the previous iteration's score (the territory
+                unit is 3265), and again with the full window when the score falls outside. K=40: -6% time, K=100: -4%,
+                K=20 and K=5 cost more nodes than they save. It changes play (root move differs in 0.1-0.3% of positions).
+
 Every replacement fails loudly if the text it expects is not in the file (the engine moved on)."""
 import os
 import sys
@@ -111,6 +123,97 @@ def forced_edits(variant):
         (CONTACT_OLD, f"    if q_depth < {k} && ({cond}) {{\n        return true;\n    }}\n" + CONTACT_OLD)])
 
 
+ORDER_ANCHOR_LOOP = "    for &reply in query.replies {\n        let outcome = resolve_turn(grid, me, enemy, query.my_mv, reply);\n"
+ROOT_OLD = """    let mut depth = 1;
+    loop {
+        ctx.root_depth = depth;
+        let result = search(
+            grid,
+            me,
+            enemy,
+            SearchFrame {
+                depth,
+                alpha: SCORE_MIN,
+                beta: SCORE_MAX,
+                current_hash: root_hash,
+                q_depth: 0,
+            },
+            ctx,
+        );
+"""
+
+
+def ordering_edits(variant):
+    if variant == "ord_clash":
+        new = ORDER_ANCHOR_LOOP.replace("    for &reply in query.replies {\n", """    let mut buf = [query.replies[0]; 4];
+    let n = query.replies.len();
+    buf[..n].copy_from_slice(query.replies);
+    // Loss, draw, continue, win for me; only the reply onto my own cell can differ from "continue" without a search.
+    let rank = |r: &SearchMove| {
+        if r.cell() != query.my_mv.cell() {
+            return 2;
+        }
+        match resolve_turn(grid, me, enemy, query.my_mv, *r) {
+            TurnOutcome::Loss => 0,
+            TurnOutcome::Draw => 1,
+            TurnOutcome::Continue => 2,
+            TurnOutcome::Win => 3,
+        }
+    };
+    buf[..n].sort_by_key(rank);
+    for &reply in &buf[..n] {
+""")
+        return ("search.rs", [(ORDER_ANCHOR_LOOP, new)])
+    if variant == "hist_malus":
+        return ("search.rs", [
+            ("    let mut best_score = SCORE_MIN;\n\n    for (i, &mv) in my_moves.iter().enumerate() {", "    let mut best_score = SCORE_MIN;\n    let mut cut_at = None;\n\n    for (i, &mv) in my_moves.iter().enumerate() {"),
+            ("        if alpha >= beta {\n            break;\n        }\n    }\n\n    let history_bonus = (depth * depth) as i32;\n",
+             "        if alpha >= beta {\n            cut_at = Some(i);\n            break;\n        }\n    }\n\n    let history_bonus = (depth * depth) as i32;\n"
+             "    if let Some(c) = cut_at {\n        for earlier in &my_moves[..c] {\n            ctx.history_table[0][grid.idx(my_head.x, my_head.y) * 4 + earlier.dir_int] -= history_bonus;\n        }\n    }\n")])
+    if variant.startswith("aspire_") and variant[len("aspire_"):].isdigit():
+        k = int(variant[len("aspire_"):]) * 1000
+        new = f"""    let mut depth = 1;
+    let mut prev: Option<i32> = None;
+    loop {{
+        ctx.root_depth = depth;
+        let (lo, hi) = match prev {{
+            Some(p) if !is_decided(p, ctx.cfg) => (p - {k}, p + {k}),
+            _ => (SCORE_MIN, SCORE_MAX),
+        }};
+        let mut result = search(
+            grid,
+            me,
+            enemy,
+            SearchFrame {{
+                depth,
+                alpha: lo,
+                beta: hi,
+                current_hash: root_hash,
+                q_depth: 0,
+            }},
+            ctx,
+        );
+        if lo > SCORE_MIN && (result.score <= lo || result.score >= hi) {{
+            result = search(
+                grid,
+                me,
+                enemy,
+                SearchFrame {{
+                    depth,
+                    alpha: SCORE_MIN,
+                    beta: SCORE_MAX,
+                    current_hash: root_hash,
+                    q_depth: 0,
+                }},
+                ctx,
+            );
+        }}
+        prev = Some(result.score);
+"""
+        return ("search.rs", [(ROOT_OLD, new)])
+    return None
+
+
 def eat_edits(variant):
     parts = variant.split("_")
     if not (len(parts) == 4 and parts[0] == "contact" and parts[1] == "eat" and parts[2].isdigit() and parts[3].isdigit()):
@@ -147,7 +250,9 @@ def cheap_edits(variant):
 
 
 def apply(src_dir, variant):
-    if eat_edits(variant):
+    if ordering_edits(variant):
+        name, edits = ordering_edits(variant)
+    elif eat_edits(variant):
         name, edits = eat_edits(variant)
     elif forced_edits(variant):
         name, edits = forced_edits(variant)
