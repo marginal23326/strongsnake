@@ -223,10 +223,40 @@ def decided(a):
                   f"{pct(k['kept'], k['n'])} | {pct(k['broke'], k['n'])} | {mean(k['gap_ok'])} / {mean(k['gap_bad'])} |")
 
 
+def analyze_positions(a):
+    """The position some turns before each lost game ended (harness trace.rs; `LOSS` lines). Per board and look-back: were the two
+    snakes already in separate rooms, and if not, how much free space they still shared and how close the heads were."""
+    AHEAD = [24, 16, 10, 5]
+    rows = {}
+    for fn in sorted(glob.glob(f"{a.dir}/**/w*.txt", recursive=True)):
+        for line in open(fn, errors="replace"):
+            if not line.startswith("LOSS"):
+                continue
+            f = line.split()
+            board, fields = f[3], f[7:7 + len(AHEAD)]
+            for k, fld in zip(AHEAD, fields):
+                if fld == "-":
+                    continue
+                sep, shared, al, aw, tail, hd, free, ll, lw = (int(x) for x in fld.split(":"))
+                rows.setdefault((board, k), []).append((sep, shared, al, aw, tail, hd, free, ll - lw))
+    if not rows:
+        return
+    print("\n#### The position before each lost game ended (one loser per game; both snakes' rooms are the free cells a head can walk to)\n")
+    print("| board | turns before the end | games | separate rooms, loser's room smaller | separate rooms, loser's room equal or bigger | one room, shared free cells <= 20 | 21-60 | > 60 | heads within 4 | loser's tail reachable | mean free cells | mean loser length minus winner length |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for (board, k), R in sorted(rows.items(), key=lambda kv: (kv[0][0], -kv[0][1])):
+        n = len(R)
+        pc = lambda c: f"{100 * sum(1 for r in R if c(r)) / n:.0f}%"
+        print(f"| {board} | {k} | {n} | {pc(lambda r: r[0] and r[2] < r[3])} | {pc(lambda r: r[0] and r[2] >= r[3])} | "
+              f"{pc(lambda r: not r[0] and r[1] <= 20)} | {pc(lambda r: not r[0] and 20 < r[1] <= 60)} | {pc(lambda r: not r[0] and r[1] > 60)} | "
+              f"{pc(lambda r: r[5] <= 4)} | {pc(lambda r: r[4])} | {sum(r[6] for r in R) / n:.0f} | {sum(r[7] for r in R) / n:+.1f} |")
+
+
 def analyze(a):
     analyze_endings(a)
     print()
     decided(a)
+    analyze_positions(a)
 
 
 def main():

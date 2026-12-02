@@ -11,6 +11,7 @@ use std::time::Instant;
 #[cfg(not(no_asym))]
 mod asym;
 mod cost;
+mod trace;
 // Older engines (rev_ variants) have a different eval signature, so the symmetry diagnostic is not built for them.
 #[cfg(no_asym)]
 mod asym {
@@ -257,16 +258,17 @@ fn death_code(reason: &str) -> char {
 /// Plays one game; `who[i]` is the engine and depth controlling snake `i`. Returns the winning snake, if any.
 fn play(
     seed: u32, w: i32, h: i32, start: Start, who: [(Eng, DepthSpec, usize); 2], max_turns: u32, stats: &mut [Side; 2], clock: &mut Clock,
-) -> (Option<usize>, u32, Ending) {
+) -> (Option<usize>, u32, Ending, trace::Trace) {
     let (state, rng) = init_state(w, h, start, seed);
     let mut snaps: [Option<(GameState, LcgRng)>; 2] = [None, None];
-    let (winner, turn, mut ending) = run(state, rng, who, max_turns, stats, clock, SimConfig::default(), Some(&mut snaps));
+    let mut trace = trace::Trace::default();
+    let (winner, turn, mut ending) = run(state, rng, who, max_turns, stats, clock, SimConfig::default(), Some(&mut snaps), Some(&mut trace));
     // Replay each snake's first proven win with food spawning switched off.
     for i in 0..2 {
         if let Some((state, rng)) = snaps[i].take() {
             let no_food = SimConfig { food: FoodSettings { minimum_food: 0, food_spawn_chance: 0, ..FoodSettings::default() }, ..SimConfig::default() };
             let (mut scratch, mut c2) = ([Side::default(), Side::default()], clock.clone());
-            let (res, ..) = run(state, rng, who, max_turns, &mut scratch, &mut c2, no_food, None);
+            let (res, ..) = run(state, rng, who, max_turns, &mut scratch, &mut c2, no_food, None, None);
             ending.no_spawn[i] = match res {
                 Some(x) if x == i => 'W',
                 Some(_) => 'L',
@@ -274,14 +276,14 @@ fn play(
             };
         }
     }
-    (winner, turn, ending)
+    (winner, turn, ending, trace)
 }
 
 /// Plays a game from `state` to its end. With `snaps`, saves the state at each snake's first proven win.
 #[allow(clippy::too_many_arguments)]
 fn run(
     mut state: GameState, mut rng: LcgRng, who: [(Eng, DepthSpec, usize); 2], max_turns: u32, stats: &mut [Side; 2], clock: &mut Clock, sim: SimConfig,
-    mut snaps: Option<&mut [Option<(GameState, LcgRng)>; 2]>,
+    mut snaps: Option<&mut [Option<(GameState, LcgRng)>; 2]>, mut trace: Option<&mut trace::Trace>,
 ) -> (Option<usize>, u32, Ending) {
     let w = state.board.width;
     let h = state.board.height;
@@ -294,6 +296,9 @@ fn run(
         let bodies: Vec<Vec<(i32, i32)>> = state.board.snakes.iter().map(|s| s.body.iter().map(|p| (p.x, p.y)).collect()).collect();
         let hp: Vec<i32> = state.board.snakes.iter().map(|s| s.health).collect();
         ending.len = [bodies[0].len(), bodies[1].len()];
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.push(&bodies);
+        }
         let mut intents = [Direction::Up; 2];
         for i in 0..2 {
             let (eng, spec, side) = who[i];
@@ -397,10 +402,25 @@ fn main() {
         let mut score_a = [0.0f64; 2];
         let mut turns = [0u32; 2];
         let mut ends = Vec::new();
+        let mut loss_lines = Vec::new();
         for (g, a_is) in [0usize, 1].into_iter().enumerate() {
             let who = if a_is == 0 { [(ea, da, 0), (eb, db, 1)] } else { [(eb, db, 1), (ea, da, 0)] };
             let mut st = [Side::default(), Side::default()];
-            let (winner, t, ending) = play(seed, w, h, start, who, max_turns, &mut st, &mut clock);
+            let (winner, t, ending, trace) = play(seed, w, h, start, who, max_turns, &mut st, &mut clock);
+            // A game with exactly one loser also gets a `LOSS` line: the position some turns before the end (trace.rs).
+            let loser = match (ending.death[0] != '-', ending.death[1] != '-') {
+                (true, false) => Some(0),
+                (false, true) => Some(1),
+                _ => None,
+            };
+            if let Some(l) = loser {
+                loss_lines.push(format!(
+                    "LOSS {seed} {g} {w}x{h} {t} {} {} {}",
+                    ending.death[l],
+                    if l == a_is { 'A' } else { 'B' },
+                    trace.fields(w, h, l),
+                ));
+            }
             // Report the ending from A's and B's point of view: death codes and lengths, the first proven result each side's
             // search reported (and the turn), then how many moves each side reported a proven win / loss.
             ends.push(format!(
@@ -431,5 +451,8 @@ fn main() {
             stats[1].moves, stats[1].secs, stats[1].depth_sum, stats[1].max_secs,
             ends[0], ends[1],
         );
+        for line in &loss_lines {
+            println!("{line}");
+        }
     }
 }
