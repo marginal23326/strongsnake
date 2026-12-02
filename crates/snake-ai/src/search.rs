@@ -533,7 +533,23 @@ fn worst_case_reply<const W: usize, const N: usize>(
     let mut worst = SCORE_MAX;
     let mut worst_reply = query.replies[0].dir;
 
-    for &reply in query.replies {
+    let mut buf = [query.replies[0]; 4];
+    let n = query.replies.len();
+    buf[..n].copy_from_slice(query.replies);
+    // Loss, draw, continue, win for me; only the reply onto my own cell can differ from "continue" without a search.
+    let rank = |r: &SearchMove| {
+        if r.cell() != query.my_mv.cell() {
+            return 2;
+        }
+        match resolve_turn(grid, me, enemy, query.my_mv, *r) {
+            TurnOutcome::Loss => 0,
+            TurnOutcome::Draw => 1,
+            TurnOutcome::Continue => 2,
+            TurnOutcome::Win => 3,
+        }
+    };
+    buf[..n].sort_by_key(rank);
+    for &reply in &buf[..n] {
         let outcome = resolve_turn(grid, me, enemy, query.my_mv, reply);
         let score = match outcome_score(outcome, query.node_depth, cfg) {
             Some(score) => score,
@@ -821,6 +837,8 @@ pub fn search<const W: usize, const N: usize>(
     let mut best_move = my_moves[0];
     let mut best_reply = replies[0].dir;
     let mut best_score = SCORE_MIN;
+    // Index of the move that cut off, if any: the moves tried before it lose history (a malus) in the same turn.
+    let mut cut_at = None;
 
     for (i, &mv) in my_moves.iter().enumerate() {
         let ate_food = grid.food.get(grid.idx(mv.x, mv.y));
@@ -862,11 +880,17 @@ pub fn search<const W: usize, const N: usize>(
             alpha = best_score;
         }
         if alpha >= beta {
+            cut_at = Some(i);
             break;
         }
     }
 
     let history_bonus = (depth * depth) as i32;
+    if let Some(c) = cut_at {
+        for earlier in &my_moves[..c] {
+            ctx.history_table[0][grid.idx(my_head.x, my_head.y) * 4 + earlier.dir_int] -= history_bonus;
+        }
+    }
     ctx.history_table[0][grid.idx(my_head.x, my_head.y) * 4 + best_move.dir_int] += history_bonus;
     ctx.history_table[1][grid.idx(en_head.x, en_head.y) * 4 + direction_index(best_reply)] += history_bonus;
 
