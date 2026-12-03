@@ -22,6 +22,8 @@
 #   lmr_mild     mild late-move reductions (bench-depth/search_variants.py explains it)
 #   parity, parity_all, tail_<K>, ratio_<K>  territory-term ideas from other strong snakes (checkerboard-usable cells, tail control,
 #                space as a share; bench-depth/territory_variants.py explains them); change play, no cost to speak of
+#   parity_sealed, sealed_<P>  the same family, for positions where the snakes are already in separate rooms (checkerboard-usable cells
+#                only there; the territory difference at P percent there); bench-depth/territory_variants.py explains them; change play
 #   patch        bench-depth/candidate.patch applied (a diff against the repo root; the file is not shipped)
 #
 # Results already in, so they are not run twice (variants of these that were removed are in git history; arena Elo of the candidate
@@ -86,7 +88,7 @@ apply_variant() { # dir variant
       python3 weight_variants.py "$d/crates/snake-ai/src/config.rs" "$w" "$val" set ;;
     food_fade_*|en_pull_*|no_cramp|cramp_scale_*|cramp_c_*) python3 eval_variants.py "$d/crates/snake-ai/src/heuristics.rs" "$2" ;;
     lmr_mild) python3 search_variants.py "$d/crates/snake-ai/src" "$2" ;;
-    parity|parity_all|tail_*|ratio_*) python3 territory_variants.py "$d/crates/snake-ai/src" "$2" ;;
+    parity|parity_all|parity_sealed|sealed_*|tail_*|ratio_*) python3 territory_variants.py "$d/crates/snake-ai/src" "$2" ;;
     *) echo "unknown variant: $2" >&2; exit 1 ;;
   esac
 }

@@ -15,7 +15,16 @@ Ideas taken from other strong snakes (Shapeshifter, 2022's most successful Battl
   ratio_<K>      Space advantage as a share: K cells times ((mine / (mine + theirs))^3 - 1/8), so a lead matters more the
                  smaller the room is (snork: `(space / (space + enemy_space))^3`). Added on top of the territory difference.
 
-Variants combine with `+` in prepare.sh (`parity+tail_4`). Every replacement fails loudly if the text it expects is not in the file."""
+Sealed rooms (the loss-position diagnostic: more than half of lost games are already in separate rooms 24 turns before the end,
+and in about a fifth of all losses the loser's room was equal or bigger, so the room count did not decide them):
+
+  parity_sealed  Checkerboard-usable cells instead of raw cells in the territory difference, only when the two snakes are in separate
+                 rooms (no cell of one territory touches the other's, heads included). There the room is closed, so the parity bound on
+                 how many cells a snake can walk through is meaningful; in open play it is not (`parity` alone lost 2 Elo).
+  sealed_<P>     The territory difference counted at P percent when the snakes are in separate rooms (100 elsewhere): is the room
+                 count worth more, or less, against food and length once nobody can take the other's cells?
+
+Variants combine with `+` in prepare.sh (`parity+tail_4`, `parity_sealed+sealed_150`). Every replacement fails loudly if the text it expects is not in the file."""
 import sys
 
 BIT_FIELD = "    pub not_right_edge: BitBoard<W, N>,\n}"
@@ -78,12 +87,37 @@ def ensure_substrate(src):
     ])
 
 
+SEALED_FIELD = "    pub tails: i32,\n}"
+SEALED_BUILD = "    VoronoiResult {\n        my_parity: parity(my_territory),\n"
+CANON_TERR = ("    let sealed_territory = voronoi.my_count - voronoi.enemy_count;\n"
+              "    let sealed_percent = 100;\n"
+              "    score += sealed_territory * unit * sealed_percent / 100;\n")
+CANON_USE = "    score += sealed_territory * unit * sealed_percent / 100;\n"
+
+
+def ensure_sealed(src):
+    """`sealed` in the Voronoi result, and the territory term in a form the sealed variants can each change one line of."""
+    vor, heur = f"{src}/voronoi.rs", f"{src}/heuristics.rs"
+    if "pub sealed:" not in open(vor).read():
+        edit(vor, [
+            (SEALED_FIELD, "    pub tails: i32,\n    /// No cell of either territory (heads included) touches the other's: the snakes are in separate rooms.\n    pub sealed: bool,\n}", "result struct"),
+            (SEALED_BUILD,
+             "    let sealed = (ctx.expand_neighbors(my_territory | BitBoard::<W, N>::with_bit(grid.idx(my_head.x, my_head.y)))\n"
+             "        & (en_territory | BitBoard::<W, N>::with_bit(grid.idx(enemy_head.x, enemy_head.y))))\n"
+             "        .is_empty();\n"
+             "    VoronoiResult {\n        sealed,\n        my_parity: parity(my_territory),\n", "result build"),
+        ])
+    if CANON_USE not in open(heur).read():
+        edit(heur, [(TERR_USE, CANON_TERR, "territory term")])
+
+
 def apply(src, variant):
     heur = f"{src}/heuristics.rs"
     ensure_substrate(src)
     head, _, arg = variant.partition("_")
     # `tail` and `ratio` add a line after the territory term, which `parity` may already have rewritten (`parity+tail_4`).
-    anchor = TERR_PARITY if TERR_PARITY in open(heur).read() else TERR_USE
+    text = open(heur).read()
+    anchor = next(a for a in (CANON_USE, TERR_PARITY, TERR_USE) if a in text)
     if variant == "parity":
         edit(heur, [(TERR_USE, TERR_PARITY, "territory term")])
     elif variant == "parity_all":
@@ -97,6 +131,14 @@ def apply(src, variant):
         edit(heur, [(anchor, anchor +
                      "    let share = voronoi.my_count as f64 / (voronoi.my_count + voronoi.enemy_count).max(1) as f64;\n"
                      f"    score += ((share * share * share - 0.125) * {int(arg)}.0 * unit as f64) as i32;\n", "territory term")])
+    elif variant == "parity_sealed":
+        ensure_sealed(src)
+        edit(heur, [("    let sealed_territory = voronoi.my_count - voronoi.enemy_count;\n",
+                     "    let sealed_territory = if voronoi.sealed { voronoi.my_parity - voronoi.en_parity } else { voronoi.my_count - voronoi.enemy_count };\n",
+                     "sealed territory")])
+    elif head == "sealed" and arg.isdigit():
+        ensure_sealed(src)
+        edit(heur, [("    let sealed_percent = 100;\n", f"    let sealed_percent = if voronoi.sealed {{ {int(arg)} }} else {{ 100 }};\n", "sealed percent")])
     else:
         sys.exit(f"unknown territory variant: {variant}")
 
