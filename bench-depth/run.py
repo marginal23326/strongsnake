@@ -68,7 +68,7 @@ class Tally:
     def row(self, name):
         n = len(self.pair_scores)
         if n < 2:
-            return f"| {name} | {2*n} | - | - | - | - | - | - | - | - | - |"
+            return f"| {name} | {2*n} | - | - | - | - |"
         m = sum(self.pair_scores) / n
         sd = math.sqrt(sum((x - m) ** 2 for x in self.pair_scores) / (n - 1))
         ci = 1.96 * sd / math.sqrt(n)
@@ -77,9 +77,8 @@ class Tally:
         a, b = self.stats
         ms = lambda s: 1000 * s[1] / s[0]
         dp = lambda s: s[2] / s[0]
-        return (f"| {name} | {2*n} | {self.w} | {self.l} | {self.d} | {100*m:.2f}% | {100*lo:.2f}–{100*hi:.2f} | "
-                f"{elo(m):+.1f} ({elo(lo):+.1f}…{elo(hi):+.1f}) | {ms(a):.1f} / {ms(b):.1f} | {dp(a):.2f} / {dp(b):.2f} | "
-                f"{1000*a[3]:.0f} / {1000*b[3]:.0f} | {verdict} |")
+        return (f"| {name} | {2*n} | {elo(m):+.1f} ({elo(lo):+.1f}…{elo(hi):+.1f}) | {ms(a):.1f} / {ms(b):.1f} | "
+                f"{dp(a):.2f} / {dp(b):.2f} | {verdict} |")
 
 
 def summarize(a):
@@ -93,22 +92,20 @@ def summarize(a):
             per_board.setdefault(board, Tally()).add(line)
             pooled.add(line)
     print(f"# Equal-depth strength test: A = {a.cand}, B = {a.base}\n")
-    print(f"{len(files)} worker files, {len(pooled.pair_scores)} seed pairs. Every seed is two games with the sides swapped; "
-          "the 95% interval is over those pairs. Score is from A's side (win 1, draw ½).\n")
-    head = ("| | games | W | L | D | score A | 95% CI | Elo A−B (95%) | ms/move A / B | depth A / B | slowest move ms A / B | verdict |\n"
-            "|---|---:|---:|---:|---:|---:|---|---|---:|---:|---:|---|")
+    print(f"{len(files)} worker files, {len(pooled.pair_scores)} seed pairs (each seed is two games with the sides swapped; "
+          "the 95% interval is over pairs).\n")
+    head = ("| | games | Elo A−B (95%) | ms/move A / B | depth A / B | verdict |\n"
+            "|---|---:|---|---:|---:|---|")
     print(head)
     print(pooled.row("**all boards**"))
     for board in sorted(per_board):
         print(per_board[board].row(board))
     odd = sum(1 for x in pooled.pair_scores if x != 0.5)
-    print(f"\nPairs where the two sides did not split the pair 1-1: {odd} of {len(pooled.pair_scores)}. "
-          "When both sides are meant to play identically (`none` against `none`), this has to be 0.")
+    print(f"\nPairs not split 1-1: {odd} of {len(pooled.pair_scores)} (must be 0 for `none` against `none`).")
 
 
 def analyze_endings(a):
-    """Where does the result come from? Per board: how the games ended, from A's side (who died and of what, or the turn
-    cap), the length of both snakes at the end, and the split by which start corner A had."""
+    """How the games ended, per board, from A's side: mean length of the game, the final lengths, and who died of what."""
     rows = {}
     for fn in sorted(glob.glob(f"{a.dir}/**/w*.txt", recursive=True)):
         for line in open(fn):
@@ -118,7 +115,7 @@ def analyze_endings(a):
             f = parts[0].split()
             board = f"{f[2]}x{f[3]}"
             r = rows.setdefault(board, {"n": 0, "slot": [[0.0, 0], [0.0, 0]], "cap": [[0.0, 0], [0.0, 0]], "turns": 0,
-                                        "end": {}, "len": [0, 0, 0], "lenwin": [0, 0, 0]})
+                                        "end": {}, "len": [0, 0, 0]})
             ends = parts[3].split() if len(parts) > 3 else [None, None]
             for slot, (res, turns) in enumerate(((float(f[4]), int(f[6])), (float(f[5]), int(f[7])))):
                 capped = turns >= a.max_turns
@@ -132,23 +129,28 @@ def analyze_endings(a):
                           "both died" if codes != "--" else "neither (cap)"
                     r["end"][key] = r["end"].get(key, 0) + 1
                     r["len"][0] += int(la); r["len"][1] += int(lb); r["len"][2] += 1
-    names = {"W": "hit the wall", "S": "starved", "B": "hit a body", "H": "lost head-on"}
-    pct = lambda x: f"{100*x[0]/x[1]:.1f}% (n={x[1]})" if x[1] else "-"
-    print("| board | games | mean turns | capped games | A score, ended early | A score, hit turn cap | A score as snake 0 (bottom-left start) | A score as snake 1 (top-right start) | mean final length A / B |")
-    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    names = {"W": "wall", "S": "starved", "B": "body", "H": "head-on"}
+    keys = [f"{who} died: {c}" for who in "AB" for c in "WSBH"] + ["both died"]
+    label = lambda k: f"{k[0]} {names[k[-1]]}" if ": " in k else k
+    print("#### How the games ended (share of games; a column is who lost and how)\n")
+    print("| board | games | mean turns | final length A / B | " + " | ".join(label(k) for k in keys) + " |")
+    print("|---|---:|---:|---:|" + "---:|" * len(keys))
     for board, r in sorted(rows.items()):
         n = r["n"]
-        ln = f"{r['len'][0]/r['len'][2]:.1f} / {r['len'][1]/r['len'][2]:.1f}" if r["len"][2] else "-"
-        print(f"| {board} | {n} | {r['turns']/n:.0f} | {100*r['cap'][1][1]/n:.1f}% | {pct(r['cap'][0])} | {pct(r['cap'][1])} | {pct(r['slot'][0])} | {pct(r['slot'][1])} | {ln} |")
-    print("\n#### How the games ended (share of all games on the board; a death code is the loser's cause)\n")
-    keys = [f"{who} died: {c}" for who in "AB" for c in "WSBH"] + ["both died", "neither (cap)"]
-    label = lambda k: f"{k[0]} {names[k[-1]]}" if ": " in k else k
-    print("| board | " + " | ".join(label(k) for k in keys) + " |")
-    print("|---|" + "---:|" * len(keys))
-    for board, r in sorted(rows.items()):
         tot = sum(r["end"].values())
+        ln = f"{r['len'][0]/r['len'][2]:.1f} / {r['len'][1]/r['len'][2]:.1f}" if r["len"][2] else "-"
         cells = [f"{100*r['end'].get(k, 0)/tot:.1f}%" if tot else "-" for k in keys]
-        print(f"| {board} | " + " | ".join(cells) + " |")
+        print(f"| {board} | {n} | {r['turns']/n:.0f} | {ln} | " + " | ".join(cells) + " |")
+    for board, r in sorted(rows.items()):
+        if r["cap"][1][1]:
+            print(f"\n{board}: {100*r['cap'][1][1]/r['n']:.1f}% of games hit the turn cap (A scored {100*r['cap'][1][0]/r['cap'][1][1]:.1f}% in them).")
+    if a.full:
+        pct = lambda x: f"{100*x[0]/x[1]:.1f}% (n={x[1]})" if x[1] else "-"
+        print("\n#### By start corner\n")
+        print("| board | A score as snake 0 (bottom-left start) | A score as snake 1 (top-right start) |")
+        print("|---|---:|---:|")
+        for board, r in sorted(rows.items()):
+            print(f"| {board} | {pct(r['slot'][0])} | {pct(r['slot'][1])} |")
 
 
 def decided(a):
@@ -225,8 +227,11 @@ def decided(a):
 
 def analyze_positions(a):
     """The position some turns before each lost game ended (harness trace.rs; `LOSS` lines). Per board and look-back: were the two
-    snakes already in separate rooms, and if not, how much free space they still shared and how close the heads were."""
+    snakes already in separate rooms, how close were the heads, and, when the loser sat in a sealed room with no way to chase its
+    own tail and a room at least the winner's, how much of that room it used up before it died ((turns survived) / (free cells it
+    could reach); about 100% means no room wasted)."""
     AHEAD = [24, 16, 10, 5]
+    shown = AHEAD if a.full else [24, 10]
     rows = {}
     for fn in sorted(glob.glob(f"{a.dir}/**/w*.txt", recursive=True)):
         for line in open(fn, errors="replace"):
@@ -241,22 +246,29 @@ def analyze_positions(a):
                 rows.setdefault((board, k), []).append((sep, shared, al, aw, tail, hd, free, ll - lw))
     if not rows:
         return
-    print("\n#### The position before each lost game ended (one loser per game; both snakes' rooms are the free cells a head can walk to)\n")
-    print("| board | turns before the end | games | separate rooms, loser's room smaller | separate rooms, loser's room equal or bigger | one room, shared free cells <= 20 | 21-60 | > 60 | heads within 4 | loser's tail reachable | mean free cells | mean loser length minus winner length |")
-    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    print("\n#### The position before each lost game ended (rooms = the free cells a head can walk to)\n")
+    extra = " mean free cells | mean loser length minus winner length |" if a.full else ""
+    print("| board | turns before the end | games | sealed, loser's room smaller | sealed, loser's room equal or bigger | one room | heads within 4 | loser's tail reachable | "
+          "room used by a sealed loser with an equal or bigger room, no tail (median) |" + extra)
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|" + ("---:|---:|" if a.full else ""))
     for (board, k), R in sorted(rows.items(), key=lambda kv: (kv[0][0], -kv[0][1])):
+        if k not in shown:
+            continue
         n = len(R)
         pc = lambda c: f"{100 * sum(1 for r in R if c(r)) / n:.0f}%"
+        used = sorted((k - 1) / r[2] for r in R if r[0] and not r[4] and r[2] >= r[3] and r[2] > 0)
+        used = f"{100 * used[len(used) // 2]:.0f}% (n={len(used)})" if used else "-"
+        tail = f" {sum(r[6] for r in R) / n:.0f} | {sum(r[7] for r in R) / n:+.1f} |" if a.full else ""
         print(f"| {board} | {k} | {n} | {pc(lambda r: r[0] and r[2] < r[3])} | {pc(lambda r: r[0] and r[2] >= r[3])} | "
-              f"{pc(lambda r: not r[0] and r[1] <= 20)} | {pc(lambda r: not r[0] and 20 < r[1] <= 60)} | {pc(lambda r: not r[0] and r[1] > 60)} | "
-              f"{pc(lambda r: r[5] <= 4)} | {pc(lambda r: r[4])} | {sum(r[6] for r in R) / n:.0f} | {sum(r[7] for r in R) / n:+.1f} |")
+              f"{pc(lambda r: not r[0])} | {pc(lambda r: r[5] <= 4)} | {pc(lambda r: r[4])} | {used} |" + tail)
 
 
 def analyze(a):
     analyze_endings(a)
-    print()
-    decided(a)
     analyze_positions(a)
+    if a.full:
+        print()
+        decided(a)
 
 
 def main():
@@ -279,6 +291,7 @@ def main():
     n = sub.add_parser("analyze")
     n.add_argument("dir")
     n.add_argument("--max-turns", type=int, default=500)
+    n.add_argument("--full", action="store_true", help="also the start-corner split, the proof tables and every look-back of the loss positions")
     a = ap.parse_args()
     {"play": play, "summarize": summarize, "analyze": analyze}[a.cmd](a)
 

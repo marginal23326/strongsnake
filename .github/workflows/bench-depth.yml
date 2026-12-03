@@ -85,7 +85,5 @@ jobs:
           {
             python3 bench-depth/run.py summarize bench-depth/all --cand "$CAND" --base "$BASE"
             echo
-            echo "### Where the result comes from (by start corner, and by games that hit the turn cap)"
-            echo
             python3 bench-depth/run.py analyze bench-depth/all --max-turns "$MAX_TURNS"
           } | tee -a "$GITHUB_STEP_SUMMARY"
