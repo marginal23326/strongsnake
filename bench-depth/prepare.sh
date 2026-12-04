@@ -26,6 +26,8 @@
 #                only there; the territory difference at P percent there); bench-depth/territory_variants.py explains them; change play
 #   fill, fill_<margin>_<nodes>  sealed-room fill solver: when the snakes are in separate rooms, the move that lets me make the most moves in my
 #                room replaces the search's if it fills <margin> more (bench-depth/fill_variants.py, fill_solver.rs explain it); changes play, costs time only in sealed positions
+#   edges_<P>, core_<P>  territory shape from the Tron post-mortem (a1k0n): P/100 cell per edge inside each territory; dead-end branches but the
+#                longest not counted, P percent of the difference added (bench-depth/shape_variants.py explains them); change play, a few bit operations per eval
 #   patch        bench-depth/candidate.patch applied (a diff against the repo root; the file is not shipped)
 #
 # Results already in, so they are not run twice (variants of these that were removed are in git history; arena Elo of the candidate
@@ -92,6 +94,7 @@ apply_variant() { # dir variant
     lmr_mild) python3 search_variants.py "$d/crates/snake-ai/src" "$2" ;;
     parity|parity_all|parity_sealed|sealed_*|tail_*|ratio_*) python3 territory_variants.py "$d/crates/snake-ai/src" "$2" ;;
     fill|fill_*) python3 fill_variants.py "$d/crates/snake-ai/src" "$2" ;;
+    edges_*|core_*) python3 shape_variants.py "$d/crates/snake-ai/src" "$2" ;;
     *) echo "unknown variant: $2" >&2; exit 1 ;;
   esac
 }
