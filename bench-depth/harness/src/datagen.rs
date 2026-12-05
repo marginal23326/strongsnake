@@ -12,7 +12,7 @@
 //!     6  i8   result of snake 0: +1 it won, 0 draw, -1 it lost      7  u8  flags (bit 0: the game hit the turn cap, so it was decided by length)
 //!     8  u8   health 0     9  u8   health 1    10 u16 length 0      12 u16 length 1      14 u16 food count
 //!     16 i32  score 0      20 i32  score 1     the search score at `depth` each snake's own search gave this position (from its own view)
-//!     24 i32  eval 0       28 i32  eval 1      the static eval (`heuristics::evaluate`) from each snake's view
+//!     24 i32  eval 0       28 i32  eval 1      the hand-written static eval (`heuristics::evaluate`, without any learned correction) from each snake's view
 //!     32 i32  teacher 0    36 i32  teacher 1   the score of a search at `teacher` (the same as `score` when teacher <= depth)
 //!     40 i16  food turn 0  42 i16  food turn 1  the turn on which each snake's Voronoi front first reaches food (0 = never)
 //!   then w*h u16 cells, index y*w + x (y up):
@@ -69,6 +69,10 @@ mod eng {
         let m = AgentState { body: FastBody::from_points(points(me)), health: me_hp };
         let e = AgentState { body: FastBody::from_points(points(en)), health: en_hp };
         let mut grid = Grid::<7, 448>::from_state(w, h, &points(food), &m.body, &e.body);
+        // The hand eval alone, also when the engine that plays has a learned correction (prepare.sh sets `has_nn` then).
+        #[cfg(has_nn)]
+        return snake_ai_base::nn::hand_only(|| evaluate(&mut grid, &m, &e, &c));
+        #[cfg(not(has_nn))]
         evaluate(&mut grid, &m, &e, &c)
     }
 }

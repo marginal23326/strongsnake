@@ -13,7 +13,7 @@
 //!
 //! File layout (little endian): magic `SNN1`, u16 w, h, hidden1, hidden2, groups, scalars, f32 eval_per_logit; then f32 arrays
 //! b1[h1], scalar_w[scalars][h1], w1[feature][h1], b2[h2], w2[h1][h2], w3[h2], b3.
-use std::sync::OnceLock;
+use std::{cell::Cell, sync::OnceLock};
 
 use crate::{bitboard::BitBoard, grid::Grid, model::AgentState, voronoi::VoronoiResult};
 
@@ -104,6 +104,19 @@ fn quantize(w: &[f32], h1: usize, max_active: usize) -> (Vec<i16>, f32) {
 }
 
 static NETS: OnceLock<Vec<Net>> = OnceLock::new();
+
+thread_local! {
+    static HAND_ONLY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with the correction switched off on this thread, so `evaluate` is the hand eval alone (the data generator records that,
+/// whichever engine plays: the net is trained as a correction to it).
+pub fn hand_only<R>(f: impl FnOnce() -> R) -> R {
+    let before = HAND_ONLY.with(|h| h.replace(true));
+    let result = f();
+    HAND_ONLY.with(|h| h.set(before));
+    result
+}
 
 #[inline(always)]
 fn add_row(acc: &mut [i16], row: &[i16]) {
@@ -234,6 +247,9 @@ impl Net {
 pub fn delta<const W: usize, const N: usize>(
     grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState, v: &VoronoiResult, mine: &BitBoard<W, N>, theirs: &BitBoard<W, N>, hand: i32,
 ) -> i32 {
+    if HAND_ONLY.with(|h| h.get()) {
+        return 0;
+    }
     let nets = NETS.get_or_init(|| WEIGHTS.iter().map(|&(_, _, bytes)| parse(bytes)).collect());
     let Some(net) = nets.iter().find(|n| n.w == grid.width && n.h == grid.height) else {
         return 0;
@@ -298,6 +314,7 @@ mod tests {
                 let hand = i32_at(24 + 4 * p);
                 let full = evaluate(&mut grid, &me, &enemy, &cfg);
                 assert_eq!(full, hand + delta(&grid, &me, &enemy, &v, &mine, &theirs, hand), "static eval differs from the data");
+                assert_eq!(hand_only(|| evaluate(&mut grid, &me, &enemy, &cfg)), hand, "hand_only is not the hand eval");
                 let got = net.forward(&grid, &me, &enemy, &v, &mine, &theirs, hand);
                 // Rounding the weights to 16 bits moves the output by about 1e-3; a feature that differs moves it by far more.
                 assert!((got - expected).abs() <= 1e-2 + 1e-2 * expected.abs(), "net output {got} but train.py computed {expected}");

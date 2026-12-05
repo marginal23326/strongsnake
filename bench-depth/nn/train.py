@@ -152,7 +152,7 @@ def fit_scale(score, z):
         return loss
 
     opt.step(closure)
-    return float(la.exp())
+    return float(la.exp().detach())
 
 
 def view(a, idx, dev):

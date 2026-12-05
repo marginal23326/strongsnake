@@ -126,8 +126,12 @@ sed -i 's/^name = "snake-ai"/name = "snake-ai-cand"/' cand/crates/snake-ai/Cargo
 sed -i 's|^snake-domain = .*|snake-domain = { package = "snake-domain-cand", path = "../snake-domain" }|' cand/crates/snake-ai/Cargo.toml
 # The symmetry diagnostic calls the eval directly, whose signature differs in older engines.
 mkdir -p .cargo
-if [[ "$CAND+$BASE" == *rev_* ]]; then
-  printf '[build]\nrustflags = ["--cfg", "no_asym"]\n' > .cargo/config.toml
+# `has_nn`: the base engine has the learned correction, which the data generator must then switch off to record the hand eval.
+flags=()
+[[ "$CAND+$BASE" == *rev_* ]] && flags+=('"--cfg", "no_asym"')
+[[ "+$BASE" =~ \+nn(_[0-9]+)?(@[A-Za-z0-9_.-]+)?(\+|$) ]] && flags+=('"--cfg", "has_nn"')
+if (( ${#flags[@]} )); then
+  printf '[build]\nrustflags = [%s]\n' "$(IFS=,; echo "${flags[*]}")" > .cargo/config.toml
 else
   rm -f .cargo/config.toml
 fi
