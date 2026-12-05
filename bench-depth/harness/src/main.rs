@@ -1,7 +1,8 @@
 //! Plays two builds of the engine against each other: `base` and `cand`, which are the repo's `crates/` with the
 //! variants chosen in prepare.sh applied (by default `base` is unmodified and `cand` has late-move reductions off). Each seed is played twice with the sides swapped, and one `PAIR` line is printed per seed.
 //!
-//! Other modes: `harness asym` (eval symmetry, asym.rs) and `harness cost` (nodes and time per node of two builds on the same positions, cost.rs).
+//! Other modes: `harness asym` (eval symmetry, asym.rs), `harness cost` (nodes and time per node of two builds on the same positions, cost.rs) and
+//! `harness gen` (training positions for a learned eval, datagen.rs).
 //!
 //! harness match <seed0> <pairs> <w> <h> <max_turns> <engineA> <depthA> <engineB> <depthB> <max_secs>
 //! (a depth is a number, or `7~8` for a time-matched mix: each move is searched at 8 with a probability that makes the side's average
@@ -10,6 +11,8 @@ use std::time::Instant;
 
 #[cfg(not(no_asym))]
 mod asym;
+#[cfg(not(no_asym))]
+mod datagen;
 mod cost;
 mod trace;
 // Older engines (rev_ variants) have a different eval signature, so the symmetry diagnostic is not built for them.
@@ -17,6 +20,13 @@ mod trace;
 mod asym {
     pub fn run(_: &[String]) {
         eprintln!("asym is not available when a rev_ variant is in use");
+        std::process::exit(2);
+    }
+}
+#[cfg(no_asym)]
+mod datagen {
+    pub fn run(_: &[String]) {
+        eprintln!("gen is not available when a rev_ variant is in use");
         std::process::exit(2);
     }
 }
@@ -366,6 +376,9 @@ fn main() {
     }
     if a.get(1).map(String::as_str) == Some("cost") {
         return cost::run(&a);
+    }
+    if a.get(1).map(String::as_str) == Some("gen") {
+        return datagen::run(&a);
     }
     if a.len() != 12 || a[1] != "match" {
         eprintln!("usage: harness match <seed0> <pairs> <w> <h>[p] <max_turns> <engineA> <depthA> <engineB> <depthB> <max_secs>");

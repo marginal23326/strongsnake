@@ -2,7 +2,7 @@ use std::cell::RefCell;
 
 use snake_domain::Point;
 
-use crate::{config::{AiConfig, FoodCurveConfig}, grid::Grid, model::AgentState, voronoi::compute_voronoi};
+use crate::{bitboard::BitBoard, config::{AiConfig, FoodCurveConfig}, grid::Grid, model::AgentState, voronoi::{VoronoiResult, compute_voronoi_cells}};
 
 /// Both snakes must be at least this long for a position to count as a dense tail race.
 const DENSE_MIN_LEN: usize = 16;
@@ -85,6 +85,25 @@ pub fn evaluate<const W: usize, const N: usize>(grid: &mut Grid<W, N>, me: &Agen
     }
 }
 
+/// The Voronoi result and both territories (mine, the enemy's) as `evaluate` sees them. Both tails leave their cells this turn
+/// (unless the snake just ate), so neither may block the other's expansion.
+pub fn eval_voronoi<const W: usize, const N: usize>(grid: &mut Grid<W, N>, me: &AgentState, enemy: &AgentState) -> (VoronoiResult, BitBoard<W, N>, BitBoard<W, N>) {
+    let leaving_tails = [me, enemy].map(|snake| {
+        (snake.health < 100).then(|| {
+            let tail = snake.body.last();
+            (tail, grid.get(tail.x, tail.y))
+        })
+    });
+    for &(tail, _) in leaving_tails.iter().flatten() {
+        grid.set(tail.x, tail.y, 0);
+    }
+    let result = compute_voronoi_cells(grid, me.body.head(), enemy.body.head(), me.body.len(), enemy.body.len(), me, enemy);
+    for &(tail, original) in leaving_tails.iter().flatten() {
+        grid.set(tail.x, tail.y, original);
+    }
+    result
+}
+
 fn evaluate_inner<const W: usize, const N: usize>(grid: &mut Grid<W, N>, me: &AgentState, enemy: &AgentState, cfg: &AiConfig) -> i32
 {
     let scores = &cfg.scores;
@@ -102,20 +121,7 @@ fn evaluate_inner<const W: usize, const N: usize>(grid: &mut Grid<W, N>, me: &Ag
 
     let mut score = me.body.len() as i32 * scores.length;
 
-    // Both tails leave their cells this turn (unless the snake just ate), so neither may block the other's expansion.
-    let leaving_tails = [me, enemy].map(|snake| {
-        (snake.health < 100).then(|| {
-            let tail = snake.body.last();
-            (tail, grid.get(tail.x, tail.y))
-        })
-    });
-    for &(tail, _) in leaving_tails.iter().flatten() {
-        grid.set(tail.x, tail.y, 0);
-    }
-    let voronoi = compute_voronoi(grid, my_head, enemy_head, me.body.len(), enemy.body.len(), me, enemy);
-    for &(tail, original) in leaving_tails.iter().flatten() {
-        grid.set(tail.x, tail.y, original);
-    }
+    let voronoi = eval_voronoi(grid, me, enemy).0;
 
     score += (voronoi.my_count - voronoi.enemy_count) * unit;
     let cramp = |count: i32, len: usize| (CRAMP_THRESHOLD - count as f64 / len as f64).max(0.0);

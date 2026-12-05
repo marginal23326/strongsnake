@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Runs `harness gen` workers (one per core) for a number of minutes and leaves one gzip file of positions per worker.
+
+  python3 nn/gen.py --shard K [--workers 3] [--boards 11x11,16x9] [--depth 4] [--teacher 0] [--every 12] [--explore 2] [--minutes 20] --out data
+
+The record layout is described at the top of harness/src/datagen.rs. Seeds of worker k start at 5_000_000 + k * 100_000, so no two workers
+(or shards) share a game."""
+import argparse, gzip, os, shutil, subprocess, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BIN = f"{HERE}/../harness/target/release/harness"
+SEED_STRIDE = 100_000
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--shard", type=int, default=0)
+    p.add_argument("--workers", type=int, default=3)
+    p.add_argument("--boards", default="11x11,16x9")
+    p.add_argument("--depth", type=int, default=4)
+    p.add_argument("--teacher", type=int, default=0)
+    p.add_argument("--every", type=int, default=12)
+    p.add_argument("--explore", type=float, default=2.0, help="percent of moves played at random (among moves that do not die at once)")
+    p.add_argument("--minutes", type=int, default=20)
+    p.add_argument("--max-turns", type=int, default=1500)
+    p.add_argument("--max-games", type=int, default=10_000_000)
+    p.add_argument("--out", default="data")
+    a = p.parse_args()
+    boards = [tuple(b.split("x")) for b in a.boards.split(",")]
+    os.makedirs(a.out, exist_ok=True)
+    procs = []
+    for i in range(a.workers):
+        k = a.shard * a.workers + i
+        w, h = boards[k % len(boards)]
+        raw = f"{a.out}/pos_{w}x{h}_{k:03d}.bin"
+        if os.path.exists(raw):
+            os.remove(raw)
+        cmd = [BIN, "gen", str(5_000_000 + k * SEED_STRIDE), str(a.max_games), w, h, str(a.max_turns), str(a.depth), str(a.teacher),
+               str(a.every), str(a.explore), str(a.minutes * 60), raw]
+        procs.append((subprocess.Popen(cmd), raw))
+    bad = 0
+    for proc, raw in procs:
+        proc.wait()
+        size = os.path.getsize(raw) if os.path.exists(raw) else 0
+        if proc.returncode != 0 or size == 0:
+            bad += 1
+            print(f"{raw}: harness exited with {proc.returncode}, {size} bytes", file=sys.stderr)
+            continue
+        with open(raw, "rb") as src, gzip.open(raw + ".gz", "wb", compresslevel=6) as dst:
+            shutil.copyfileobj(src, dst)
+        os.remove(raw)
+    if bad:
+        sys.exit(f"{bad} of {len(procs)} workers produced no data")
+
+
+if __name__ == "__main__":
+    main()

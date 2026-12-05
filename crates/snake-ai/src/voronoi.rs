@@ -17,21 +17,29 @@ pub struct VoronoiResult {
 
 pub fn compute_voronoi<const W: usize, const N: usize>(grid: &Grid<W, N>, my_head: Point, enemy_head: Point, my_len: usize, en_len: usize, me: &AgentState, enemy: &AgentState) -> VoronoiResult
 {
+    compute_voronoi_cells(grid, my_head, enemy_head, my_len, en_len, me, enemy).0
+}
+
+/// `compute_voronoi`, and the two territories themselves (my cells, the enemy's) as well.
+pub fn compute_voronoi_cells<const W: usize, const N: usize>(
+    grid: &Grid<W, N>, my_head: Point, enemy_head: Point, my_len: usize, en_len: usize, me: &AgentState, enemy: &AgentState,
+) -> (VoronoiResult, BitBoard<W, N>, BitBoard<W, N>)
+{
+    let mut cells = [BitBoard::<W, N>::empty(); 2];
     #[cfg(feature = "profiling")]
-    {
+    let result = {
         let start = std::time::Instant::now();
-        let res = compute_voronoi_inner(grid, my_head, enemy_head, my_len, en_len, me, enemy);
+        let res = compute_voronoi_inner(grid, my_head, enemy_head, my_len, en_len, me, enemy, &mut cells);
         crate::PERF_STATS.with(|s| {
             let mut st = s.borrow_mut();
             st.voronoi_calls += 1;
             st.voronoi_duration += start.elapsed();
         });
         res
-    }
+    };
     #[cfg(not(feature = "profiling"))]
-    {
-        compute_voronoi_inner(grid, my_head, enemy_head, my_len, en_len, me, enemy)
-    }
+    let result = compute_voronoi_inner(grid, my_head, enemy_head, my_len, en_len, me, enemy, &mut cells);
+    (result, cells[0], cells[1])
 }
 
 /// Turns of body release the Voronoi expansion models; later segments stay walls. Releases far ahead are guesses the
@@ -84,6 +92,7 @@ fn compute_voronoi_inner<const W: usize, const N: usize>(
     en_len: usize,
     me: &AgentState,
     enemy: &AgentState,
+    cells: &mut [BitBoard<W, N>; 2],
 ) -> VoronoiResult {
     let mut my_front = BitBoard::<W, N>::with_bit(grid.idx(my_head.x, my_head.y));
     let mut en_front = BitBoard::<W, N>::with_bit(grid.idx(enemy_head.x, enemy_head.y));
@@ -186,6 +195,8 @@ fn compute_voronoi_inner<const W: usize, const N: usize>(
 
         unvisited &= !(my_front | en_front);
     }
+
+    *cells = [my_territory, en_territory];
 
     VoronoiResult {
         my_count: my_territory.count_ones() as i32,
