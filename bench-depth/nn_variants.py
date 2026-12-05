@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""The learned eval correction for bench-depth/prepare.sh. It changes play (the eval) and costs time per leaf.
+
+    nn_variants.py <crates/snake-ai/src> <variant>
+
+  nn        the net's correction added to every leaf eval, in full
+  nn_<P>    the same at P percent of its size (nn_50: half the correction)
+
+Weights come from bench-depth/nn/weights/ (nn_<w>x<h>.bin, and the .test file next to it, which train.py writes); a board without a
+file is played as before. The engine gets src/nn.rs (bench-depth/nn/nn.rs with the weights files baked in), the files under
+src/nn_weights/, a `pub mod nn;` line and a call at the end of `evaluate_inner`. The call needs the territory cells that `eval_voronoi` returns.
+`cargo test -p snake-ai nn` runs the check that Rust and train.py give the same output on the same positions.
+
+Each edit fails loudly if the text it expects is not there."""
+import glob, os, re, shutil, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def swap(text, path, old, new, what):
+    if old not in text:
+        sys.exit(f"variant needs this text in {path} ({what}), which is not there (already applied, or the engine moved on):\n{old}")
+    return text.replace(old, new, 1)
+
+
+def apply(src, variant):
+    percent = 100
+    if variant != "nn":
+        head, _, arg = variant.partition("_")
+        if head != "nn" or not arg.isdigit():
+            sys.exit(f"unknown nn variant: {variant}")
+        percent = int(arg)
+    weights = sorted(glob.glob(f"{HERE}/nn/weights/nn_*x*.bin"))
+    if not weights:
+        sys.exit("no nets in bench-depth/nn/weights (train.py writes nn_<w>x<h>.bin there)")
+    os.makedirs(f"{src}/nn_weights", exist_ok=True)
+    entries, tests = [], []
+    for path in weights:
+        name = os.path.basename(path)
+        w, h = re.fullmatch(r"nn_(\d+)x(\d+)\.bin", name).groups()
+        shutil.copy(path, f"{src}/nn_weights/{name}")
+        entries.append(f'    ({w}, {h}, include_bytes!("nn_weights/{name}")),')
+        test = path[:-4] + ".test"
+        if os.path.exists(test):
+            shutil.copy(test, f"{src}/nn_weights/{os.path.basename(test)}")
+            tests.append(f'        ({w}, {h}, include_bytes!("nn_weights/{os.path.basename(test)}")),')
+    text = open(f"{HERE}/nn/nn.rs").read()
+    text = swap(text, "nn.rs", "    /*WEIGHTS*/\n", "\n".join(entries) + "\n", "weights marker")
+    text = swap(text, "nn.rs", "        /*TESTS*/\n", "\n".join(tests) + ("\n" if tests else ""), "tests marker")
+    text = swap(text, "nn.rs", "const NN_PERCENT: i32 = 100;", f"const NN_PERCENT: i32 = {percent};", "percent constant")
+    open(f"{src}/nn.rs", "w").write(text)
+
+    lib = f"{src}/lib.rs"
+    t = open(lib).read()
+    open(lib, "w").write(swap(t, lib, "pub mod model;\n", "pub mod model;\npub mod nn;\n", "module list"))
+
+    heur = f"{src}/heuristics.rs"
+    t = open(heur).read()
+    t = swap(t, heur, "    let voronoi = eval_voronoi(grid, me, enemy).0;\n", "    let (voronoi, nn_mine, nn_theirs) = eval_voronoi(grid, me, enemy);\n", "voronoi call")
+    t = swap(t, heur, "\n    score\n}\n", "\n    score += crate::nn::delta(grid, me, enemy, &voronoi, &nn_mine, &nn_theirs, score);\n    score\n}\n", "end of evaluate_inner")
+    open(heur, "w").write(t)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    apply(sys.argv[1], sys.argv[2])

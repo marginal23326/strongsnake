@@ -1,0 +1,67 @@
+# Trains the learned eval (bench-depth/nn/train.py) on the positions of an `nn-data` run, one job per board, on the Actions runner's CPU.
+# Download the result with: gh run download <id> -R <repo> -p "weights-*" -D bench-depth/nn/weights   (then move the files up one level if
+# gh nests them, commit nn_<w>x<h>.bin and .test, and use the variants `nn` / `nn_<P>` in bench-depth).
+name: nn-train
+
+on:
+  workflow_dispatch:
+    inputs:
+      data_run:
+        description: "Run id of the nn-data run whose positions to train on"
+        required: true
+      boards:
+        description: "Boards to train, as a JSON list (one net each)"
+        default: '["11x11","16x9"]'
+      hidden:
+        description: "Units in the first layer (a multiple of 8; the cost per leaf grows with it)"
+        default: "64"
+      groups:
+        description: "Input groups, the sum of: 1 heads, 2 bodies, 4 food, 8 territory (15 = all)"
+        default: "15"
+      epochs:
+        description: "Passes over the data"
+        default: "6"
+      lam:
+        description: "Weight of the game result against the teacher score in the training target (1 = result only)"
+        default: "0.5"
+      max_pos:
+        description: "Use at most this many positions per board (0 = all)"
+        default: "0"
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  train:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        board: ${{ fromJSON(inputs.boards) }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install
+        run: pip install --break-system-packages numpy torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+      - name: Download positions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "${{ inputs.data_run }}" -R "${{ github.repository }}" -p "data-*" -D nn_data
+      - name: Train
+        working-directory: bench-depth
+        run: >
+          python3 nn/train.py --data ../nn_data --board "${{ matrix.board }}" --out weights --hidden "${{ inputs.hidden }}" --groups "${{ inputs.groups }}"
+          --epochs "${{ inputs.epochs }}" --lam "${{ inputs.lam }}" --max-pos "${{ inputs.max_pos }}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check that the engine computes what train.py computed
+        working-directory: bench-depth
+        run: |
+          rustup update stable --no-self-update
+          mkdir -p nn/weights
+          cp weights/nn_${{ matrix.board }}.* nn/weights/
+          CAND=nn BASE=none bash prepare.sh
+          cd cand && cargo test --release -p snake-ai-cand nn
+      - uses: actions/upload-artifact@v7
+        with:
+          name: weights-${{ matrix.board }}
+          path: bench-depth/weights

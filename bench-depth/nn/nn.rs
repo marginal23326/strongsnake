@@ -1,0 +1,285 @@
+//! A learned correction to the static eval (bench-depth/nn/train.py trains it; bench-depth/nn_variants.py puts this file into the engine as `src/nn.rs`).
+//!
+//! The net sees the position through sparse one-hot cell features and a few dense numbers, and says by how much the hand-written eval is
+//! off in terms of win probability (a logit); `delta` turns that into eval units. One net per board size, baked into the binary
+//! (`WEIGHTS`); a board without a net gets 0, so the engine plays exactly as it did.
+//!
+//! The feature definition is repeated in train.py (`build`) and has to stay in step with it: the test at the bottom feeds positions that
+//! train.py wrote, with the outputs it computed, through the code below and compares.
+//!
+//! File layout (little endian): magic `SNN1`, u16 w, h, hidden1, hidden2, groups, scalars, f32 eval_per_logit; then f32 arrays
+//! b1[h1], scalar_w[scalars][h1], w1[feature][h1], b2[h2], w2[h1][h2], w3[h2], b3.
+use std::sync::OnceLock;
+
+use crate::{bitboard::BitBoard, grid::Grid, model::AgentState, voronoi::VoronoiResult};
+
+/// Percent of the net's correction added to the score.
+const NN_PERCENT: i32 = 100;
+/// The correction never moves the score by more than this (100 territory cells at the default unit).
+const NN_CAP: f32 = 326_500.0;
+
+const N_SCALARS: usize = 12;
+const N_PLANES: usize = 17;
+const UNIT_SCALE: f32 = 65_300.0;
+/// Turns until a body segment frees its cell: 1 | 2 | 3-4 | 5-7 | 8-12 | 13+ (bucket = number of edges <= ttl).
+const BODY_EDGES: [i32; 5] = [2, 3, 5, 8, 13];
+/// Planes belonging to each group bit: 1 heads, 2 bodies, 4 food, 8 territory.
+const GROUP_PLANES: [(u16, &[usize]); 4] = [(1, &[0, 1]), (2, &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]), (4, &[14]), (8, &[15, 16])];
+const MAX_H1: usize = 512;
+const MAX_H2: usize = 64;
+
+/// (width, height, file) of every net the engine knows. Filled in by nn_variants.py.
+const WEIGHTS: &[(i32, i32, &[u8])] = &[
+    /*WEIGHTS*/
+];
+
+struct Net {
+    w: i32,
+    h: i32,
+    h1: usize,
+    h2: usize,
+    /// Row of the weight matrix for each plane (None: the plane is switched off).
+    rank: [Option<usize>; N_PLANES],
+    eval_per_logit: f32,
+    b1: Vec<f32>,
+    scalar_w: Vec<f32>,
+    w1: Vec<f32>,
+    b2: Vec<f32>,
+    w2: Vec<f32>,
+    w3: Vec<f32>,
+    b3: f32,
+}
+
+fn parse(bytes: &[u8]) -> Net {
+    assert_eq!(&bytes[0..4], b"SNN1", "bad net file");
+    let u16_at = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]) as usize;
+    let (w, h, h1, h2, groups, scalars) = (u16_at(4), u16_at(6), u16_at(8), u16_at(10), u16_at(12) as u16, u16_at(14));
+    assert!(scalars == N_SCALARS && h1 % 8 == 0 && h1 <= MAX_H1 && h2 % 8 == 0 && h2 <= MAX_H2, "net file does not fit this engine");
+    let eval_per_logit = f32::from_le_bytes(bytes[16..20].try_into().unwrap());
+    let mut rank = [None; N_PLANES];
+    let mut next = 0;
+    for (bit, planes) in GROUP_PLANES {
+        if groups & bit != 0 {
+            for &p in planes {
+                rank[p] = Some(next);
+                next += 1;
+            }
+        }
+    }
+    let inputs = next * w * h;
+    let mut at = 20;
+    let mut take = |count: usize| {
+        let v: Vec<f32> = bytes[at..at + 4 * count].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        at += 4 * count;
+        v
+    };
+    let b1 = take(h1);
+    let scalar_w = take(scalars * h1);
+    let w1 = take(inputs * h1);
+    let b2 = take(h2);
+    let w2 = take(h2 * h1);
+    let w3 = take(h2);
+    let b3 = take(1)[0];
+    assert_eq!(at, bytes.len(), "net file has the wrong size");
+    Net { w: w as i32, h: h as i32, h1, h2, rank, eval_per_logit, b1, scalar_w, w1, w2, b2, w3, b3 }
+}
+
+static NETS: OnceLock<Vec<Net>> = OnceLock::new();
+
+#[inline(always)]
+fn add_row(acc: &mut [f32], row: &[f32]) {
+    for (a, r) in acc.iter_mut().zip(row) {
+        *a += *r;
+    }
+}
+
+/// The same function compiled for AVX2 (every sum below is element by element in a fixed order, so the result is the same as without).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn forward_avx2<const W: usize, const N: usize>(
+    net: &Net, grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState, v: &VoronoiResult, mine: &BitBoard<W, N>, theirs: &BitBoard<W, N>, hand: i32,
+) -> f32 {
+    net.forward_impl(grid, me, enemy, v, mine, theirs, hand)
+}
+
+impl Net {
+    /// The net's output (a logit correction) for `me` against `enemy`; `hand` is the static score the engine computed.
+    #[allow(clippy::too_many_arguments)]
+    fn forward<const W: usize, const N: usize>(
+        &self, grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState, v: &VoronoiResult, mine: &BitBoard<W, N>, theirs: &BitBoard<W, N>, hand: i32,
+    ) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU has AVX2.
+            return unsafe { forward_avx2(self, grid, me, enemy, v, mine, theirs, hand) };
+        }
+        self.forward_impl(grid, me, enemy, v, mine, theirs, hand)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_impl<const W: usize, const N: usize>(
+        &self, grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState, v: &VoronoiResult, mine: &BitBoard<W, N>, theirs: &BitBoard<W, N>, hand: i32,
+    ) -> f32 {
+        let (h1, n) = (self.h1, (self.w * self.h) as usize);
+        let mut acc = [0f32; MAX_H1];
+        let acc = &mut acc[..h1];
+        acc.copy_from_slice(&self.b1);
+
+        let never = |t: i32| if t == 0 { 1.0 } else { t.min(20) as f32 / 20.0 };
+        let (my_len, en_len) = (me.body.len() as f32, enemy.body.len() as f32);
+        let (my_t, en_t) = (v.my_count as f32, v.enemy_count as f32);
+        let scalars = [
+            my_len / 50.0,
+            en_len / 50.0,
+            ((my_len - en_len) / 10.0).clamp(-3.0, 3.0),
+            me.health as f32 / 100.0,
+            enemy.health as f32 / 100.0,
+            my_t / n as f32,
+            en_t / n as f32,
+            (my_t - en_t) / n as f32,
+            never(v.my_food_turn),
+            never(v.en_food_turn),
+            (hand as f32 / UNIT_SCALE).clamp(-6.0, 6.0) / 6.0,
+            grid.food.count_ones() as f32 / 10.0,
+        ];
+        for (s, &x) in scalars.iter().enumerate() {
+            for (a, w) in acc.iter_mut().zip(&self.scalar_w[s * h1..(s + 1) * h1]) {
+                *a += w * x;
+            }
+        }
+
+        let mut add = |plane: usize, cell: usize| {
+            if let Some(r) = self.rank[plane] {
+                let f = r * n + cell;
+                add_row(acc, &self.w1[f * h1..(f + 1) * h1]);
+            }
+        };
+        let cell_of = |p: snake_domain::Point| (p.y * self.w + p.x) as usize;
+        add(0, cell_of(me.body.head()));
+        add(1, cell_of(enemy.body.head()));
+        // Bodies from the tail up, so where segments are stacked the one that frees the cell last is the one that counts.
+        for (snake, base) in [(me, 2usize), (enemy, 8usize)] {
+            let len = snake.body.len();
+            let mut seen = BitBoard::<W, N>::empty();
+            for k in (1..len).rev() {
+                let cell = cell_of(snake.body.get(k));
+                if seen.get(cell) {
+                    continue;
+                }
+                seen.set(cell);
+                let ttl = (len - k) as i32;
+                let bucket = BODY_EDGES.iter().filter(|&&e| e <= ttl).count();
+                add(base + bucket, cell);
+            }
+        }
+        let mut food = grid.food;
+        while let Some(cell) = food.pop_first() {
+            add(14, cell);
+        }
+        let (mut t1, mut t2) = (*mine, *theirs);
+        while let Some(cell) = t1.pop_first() {
+            add(15, cell);
+        }
+        while let Some(cell) = t2.pop_first() {
+            add(16, cell);
+        }
+
+        let h2 = self.h2;
+        let mut hidden = [0f32; MAX_H2];
+        let hidden = &mut hidden[..h2];
+        hidden.copy_from_slice(&self.b2);
+        for (i, a) in acc.iter().enumerate() {
+            let a = a.clamp(0.0, 1.0);
+            if a != 0.0 {
+                for (o, w) in hidden.iter_mut().zip(&self.w2[i * h2..(i + 1) * h2]) {
+                    *o += a * w;
+                }
+            }
+        }
+        let mut out = self.b3;
+        for (o, w) in hidden.iter().zip(&self.w3) {
+            out += w * o.clamp(0.0, 1.0);
+        }
+        out
+    }
+}
+
+/// How much to add to the static score `hand` of this position (0 when there is no net for the board).
+#[allow(clippy::too_many_arguments)]
+pub fn delta<const W: usize, const N: usize>(
+    grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState, v: &VoronoiResult, mine: &BitBoard<W, N>, theirs: &BitBoard<W, N>, hand: i32,
+) -> i32 {
+    let nets = NETS.get_or_init(|| WEIGHTS.iter().map(|&(_, _, bytes)| parse(bytes)).collect());
+    let Some(net) = nets.iter().find(|n| n.w == grid.width && n.h == grid.height) else {
+        return 0;
+    };
+    let logit = net.forward(grid, me, enemy, v, mine, theirs, hand);
+    (logit * net.eval_per_logit * NN_PERCENT as f32 / 100.0).clamp(-NN_CAP, NN_CAP) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::AiConfig, heuristics::{eval_voronoi, evaluate}, model::FastBody};
+    use snake_domain::Point;
+
+    /// Test positions written by train.py: (p, expected output, record) with the record layout of harness/src/datagen.rs.
+    const TESTS: &[(i32, i32, &[u8])] = &[
+        /*TESTS*/
+    ];
+
+    #[test]
+    fn rust_matches_python() {
+        let nets: Vec<Net> = WEIGHTS.iter().map(|&(_, _, b)| parse(b)).collect();
+        let cfg = AiConfig::default();
+        let mut checked = 0;
+        for &(w, h, bytes) in TESTS {
+            let net = nets.iter().find(|n| n.w == w && n.h == h).expect("no net for the test board");
+            let n = (w * h) as usize;
+            let rec = 44 + 2 * n;
+            assert_eq!(bytes.len() % (rec + 5), 0);
+            for chunk in bytes.chunks_exact(rec + 5) {
+                let (p, expected) = (chunk[0] as usize, f32::from_le_bytes(chunk[1..5].try_into().unwrap()));
+                let r = &chunk[5..];
+                let i32_at = |o: usize| i32::from_le_bytes(r[o..o + 4].try_into().unwrap());
+                let u16_at = |o: usize| u16::from_le_bytes([r[o], r[o + 1]]);
+                let cells: Vec<u16> = (0..n).map(|i| u16_at(44 + 2 * i)).collect();
+                let mut bodies: [Vec<(usize, Point)>; 2] = [vec![], vec![]];
+                let mut food = vec![];
+                for (i, &c) in cells.iter().enumerate() {
+                    let pt = Point { x: (i as i32) % w, y: (i as i32) / w };
+                    match (c & 0xFFF) >> 8 {
+                        1 => bodies[0].push(((c & 0xFF) as usize, pt)),
+                        2 => bodies[1].push(((c & 0xFF) as usize, pt)),
+                        _ if c & 0xFFF == 1 => food.push(pt),
+                        _ => {}
+                    }
+                }
+                for b in &mut bodies {
+                    b.sort_by_key(|&(k, _)| k);
+                }
+                let state = |s: usize| AgentState { body: FastBody::from_points(bodies[s].iter().map(|&(_, p)| p)), health: r[8 + s] as i32 };
+                let (me, enemy) = (state(p), state(1 - p));
+                let mut grid = Grid::<7, 448>::from_state(w, h, &food, &me.body, &enemy.body);
+                let (v, mine, theirs) = eval_voronoi(&mut grid, &me, &enemy);
+                // The territory the data holds is the one the engine computes now.
+                for (i, &c) in cells.iter().enumerate() {
+                    let owner = (c >> 12) & 3;
+                    let want = if owner == 0 { 0 } else if (owner as usize - 1) == p { 1 } else { 2 };
+                    let got = if mine.get(i) { 1 } else if theirs.get(i) { 2 } else { 0 };
+                    assert_eq!(got, want, "territory differs from the data at cell {i}");
+                }
+                // `evaluate` is the hand eval plus the correction; the data holds the hand eval alone.
+                let hand = i32_at(24 + 4 * p);
+                let full = evaluate(&mut grid, &me, &enemy, &cfg);
+                assert_eq!(full, hand + delta(&grid, &me, &enemy, &v, &mine, &theirs, hand), "static eval differs from the data");
+                let got = net.forward(&grid, &me, &enemy, &v, &mine, &theirs, hand);
+                assert!((got - expected).abs() <= 1e-3 * (1.0 + expected.abs()), "net output {got} but train.py computed {expected}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 0 || TESTS.is_empty(), "no test positions checked");
+    }
+}

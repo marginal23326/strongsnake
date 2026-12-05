@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Trains the learned evaluation on positions from `harness gen` (bench-depth/harness/src/datagen.rs; the nn-data workflow makes them).
+
+    python3 nn/train.py --data nn_data --board 11x11 --out nn/weights [--hidden 128] [--epochs 6] [--lam 0.5] [--groups 15]
+
+What the net is. It does not replace the hand-written eval, it corrects it: the logit that the snake "me" wins is
+    z = a * hand_eval + net(position)
+with `a` fitted once (hand eval alone as a logistic predictor) and the net's last layer starting at zero, so training can only improve on
+the eval the engine has now. At play time the engine adds `net / a` to its score (`nn.rs`). The net is an NNUE-style one: sparse one-hot
+cell features -> `--hidden` units (clipped to 0..1) -> 32 -> 1, plus a few dense numbers (lengths, health, territory sizes, ...).
+
+Inputs (17 planes of w*h one-hot cells, from the point of view of "me"; groups switch them on, `--groups` is the sum of the bits):
+    1  heads         my head, enemy head
+    2  bodies        my body by turns until each segment frees its cell (1, 2, 3-4, 5-7, 8-12, 13+), the same for the enemy; heads excluded
+    4  food
+    8  territory     the cells of my / the enemy's Voronoi territory, as the eval computes it
+Targets: the game result (win 1, draw 0.5, loss 0) mixed with the squashed score of the deeper `teacher` search that the data holds:
+    target = lam * result + (1 - lam) * sigmoid(a_t * teacher_score).
+Each position is used from both snakes' points of view, with random mirror images of the board. Games, not positions, are split into
+training and validation (so the validation numbers are not flattered by neighbouring positions of the same game).
+
+Prints the validation log-loss of the net against the game result next to three baselines that need no net: the hand eval, the score
+of the search at the depth that played, and the teacher's score; then writes `<out>/nn_<w>x<h>.bin` (read by nn.rs) and
+`<out>/nn_<w>x<h>.test` (positions with the outputs, which the Rust test compares against)."""
+import argparse, glob, gzip, json, math, os, struct, sys, time
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+HEADER = 44
+N_PLANES = 17
+N_SCALARS = 12
+UNIT_SCALE = 65300.0                    # 20 territory cells (the eval's unit is 3265)
+BODY_EDGES = [2, 3, 5, 8, 13]           # ttl 1 | 2 | 3-4 | 5-7 | 8-12 | 13+
+GROUP_PLANES = {1: [0, 1], 2: list(range(2, 14)), 4: [14], 8: [15, 16]}
+MAGIC = b"SNN1"
+
+
+def rec_dtype(n):
+    return np.dtype([("w", "u1"), ("h", "u1"), ("turn", "<u2"), ("left", "<u2"), ("res", "i1"), ("flags", "u1"), ("hp0", "u1"), ("hp1", "u1"),
+                     ("len0", "<u2"), ("len1", "<u2"), ("nfood", "<u2"), ("s0", "<i4"), ("s1", "<i4"), ("e0", "<i4"), ("e1", "<i4"),
+                     ("t0", "<i4"), ("t1", "<i4"), ("ft0", "<i2"), ("ft1", "<i2"), ("cells", "<u2", (n,))])
+
+
+def enabled_planes(groups):
+    return [p for bit, planes in sorted(GROUP_PLANES.items()) if groups & bit for p in planes]
+
+
+def load(paths, w, h, max_pos):
+    n = w * h
+    dt = rec_dtype(n)
+    assert dt.itemsize == HEADER + 2 * n
+    parts, game, base = [], [], 0
+    total = 0
+    for i, path in enumerate(paths):
+        raw = gzip.open(path).read() if path.endswith(".gz") else open(path, "rb").read()
+        if len(raw) % dt.itemsize:
+            raw = raw[: len(raw) - len(raw) % dt.itemsize]
+        a = np.frombuffer(raw, dtype=dt)
+        turn = a["turn"].astype(np.int64)
+        new = np.concatenate([[True], turn[1:] <= turn[:-1]])
+        game.append(base + np.cumsum(new))
+        base += int(new.sum()) + 1
+        parts.append(a)
+        total += len(a)
+        if max_pos and total >= max_pos:
+            break
+    a = np.concatenate(parts)
+    game = np.concatenate(game)
+    if max_pos and len(a) > max_pos:
+        a, game = a[:max_pos], game[:max_pos]
+    return a, game
+
+
+def build(cells, p, f, flip, w, h, groups, planes_on):
+    """Input planes and scalars for a batch. `cells` is (B, N) int; `p` (B,) is 0 when snake 0 is "me", 1 otherwise; `f` holds the header columns."""
+    B = cells.shape[0]
+    n = w * h
+    c = cells.int()
+    if flip:
+        c = c.view(B, h, w)
+        if flip & 1:
+            c = c.flip(2)
+        if flip & 2:
+            c = c.flip(1)
+        if flip & 4:
+            c = c.transpose(1, 2)
+        c = c.reshape(B, n)
+    content = c & 0xFFF
+    terr = (c >> 12) & 3
+    me_id = (p + 1).int()[:, None]
+    en_id = (2 - p).int()[:, None]
+    snake = content >> 8
+    k = content & 0xFF
+    mine, theirs = snake == me_id, snake == en_id
+    p0 = p == 0
+    my_len = torch.where(p0, f["len0"], f["len1"]).int()
+    en_len = torch.where(p0, f["len1"], f["len0"]).int()
+    edges = torch.tensor(BODY_EDGES, device=c.device, dtype=torch.int32)
+    my_b = torch.bucketize(my_len[:, None] - k, edges, right=True)
+    en_b = torch.bucketize(en_len[:, None] - k, edges, right=True)
+    my_body, en_body = mine & (k > 0), theirs & (k > 0)
+    planes = [mine & (k == 0), theirs & (k == 0)]
+    planes += [my_body & (my_b == b) for b in range(6)]
+    planes += [en_body & (en_b == b) for b in range(6)]
+    planes += [content == 1, terr == me_id, terr == en_id]
+    x = torch.stack(planes, 1)[:, planes_on].float().reshape(B, -1)
+    my_t = (terr == me_id).sum(1).float()
+    en_t = (terr == en_id).sum(1).float()
+    ev = torch.where(p0, f["e0"], f["e1"]).float()
+    ft_my = torch.where(p0, f["ft0"], f["ft1"]).float()
+    ft_en = torch.where(p0, f["ft1"], f["ft0"]).float()
+    never = lambda t: torch.where(t == 0, torch.full_like(t, 20.0), t.clamp(max=20.0)) / 20.0
+    sc = torch.stack([
+        my_len / 50.0, en_len / 50.0, ((my_len - en_len) / 10.0).clamp(-3, 3),
+        torch.where(p0, f["hp0"], f["hp1"]).float() / 100.0, torch.where(p0, f["hp1"], f["hp0"]).float() / 100.0,
+        my_t / n, en_t / n, (my_t - en_t) / n, never(ft_my), never(ft_en),
+        (ev / UNIT_SCALE).clamp(-6, 6) / 6.0, f["nfood"].float() / 10.0,
+    ], 1)
+    return x, sc
+
+
+class Net(nn.Module):
+    def __init__(self, nin, h1, h2):
+        super().__init__()
+        self.l1 = nn.Linear(nin, h1)
+        self.ls = nn.Linear(N_SCALARS, h1, bias=False)
+        self.l2 = nn.Linear(h1, h2)
+        self.l3 = nn.Linear(h2, 1)
+        nn.init.constant_(self.l1.bias, 0.5)
+        nn.init.zeros_(self.l3.weight)
+        nn.init.zeros_(self.l3.bias)
+
+    def forward(self, x, sc):
+        a1 = (self.l1(x) + self.ls(sc)).clamp(0, 1)
+        a2 = self.l2(a1).clamp(0, 1)
+        return self.l3(a2).squeeze(-1)
+
+
+def fit_scale(score, z):
+    """The `a` in sigmoid(a * score) that fits the results best (cross-entropy), by 1-D LBFGS."""
+    score = score.clamp(-1e6, 1e6).double()
+    z = z.double()
+    la = torch.tensor([math.log(3e-5)], dtype=torch.double, requires_grad=True)
+    opt = torch.optim.LBFGS([la], lr=0.5, max_iter=60)
+
+    def closure():
+        opt.zero_grad()
+        loss = nn.functional.binary_cross_entropy_with_logits(la.exp() * score, z)
+        loss.backward()
+        return loss
+
+    opt.step(closure)
+    return float(la.exp())
+
+
+def view(a, idx, dev):
+    f = {k: torch.as_tensor(a[k][idx].astype(np.int32 if a[k].dtype.kind in "iu" else np.float32), device=dev)
+         for k in ("len0", "len1", "hp0", "hp1", "nfood", "e0", "e1", "s0", "s1", "t0", "t1", "ft0", "ft1", "res", "left")}
+    return f
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", required=True, help="directory with pos_<w>x<h>_*.bin(.gz) files (searched recursively)")
+    ap.add_argument("--board", required=True, help="e.g. 11x11")
+    ap.add_argument("--out", default="nn/weights")
+    ap.add_argument("--hidden", type=int, default=128)
+    ap.add_argument("--hidden2", type=int, default=32)
+    ap.add_argument("--groups", type=int, default=15, help="input groups (sum of: 1 heads, 2 bodies, 4 food, 8 territory)")
+    ap.add_argument("--epochs", type=int, default=6)
+    ap.add_argument("--batch", type=int, default=16384)
+    ap.add_argument("--lr", type=float, default=2e-3)
+    ap.add_argument("--lam", type=float, default=0.5, help="weight of the game result against the teacher score in the target")
+    ap.add_argument("--max-pos", type=int, default=0, help="use at most this many positions (0 = all)")
+    ap.add_argument("--val-every", type=int, default=25, help="every this many games, one goes to validation")
+    ap.add_argument("--seed", type=int, default=1)
+    a_ = ap.parse_args()
+    torch.manual_seed(a_.seed)
+    np.random.seed(a_.seed)
+    w, h = map(int, a_.board.split("x"))
+    n = w * h
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    paths = sorted(glob.glob(f"{a_.data}/**/pos_{a_.board}_*.bin*", recursive=True))
+    if not paths:
+        sys.exit(f"no pos_{a_.board}_*.bin(.gz) files under {a_.data}")
+    t0 = time.time()
+    a, game = load(paths, w, h, a_.max_pos)
+    print(f"{len(a)} positions from {len(paths)} files, {len(np.unique(game))} games, loaded in {time.time() - t0:.0f} s; device {dev}")
+    is_val = (game % a_.val_every) == 0
+    tr_idx, va_idx = np.flatnonzero(~is_val), np.flatnonzero(is_val)
+    cells = torch.as_tensor(a["cells"].view(np.int16), device=dev)
+    allf = view(a, np.arange(len(a)), dev)
+    planes_on = enabled_planes(a_.groups)
+    nin = len(planes_on) * n
+    can_transpose = w == h
+
+    def batch(idx, p, flip):
+        idx_t = torch.as_tensor(idx, device=dev)
+        f = {k: v[idx_t] for k, v in allf.items()}
+        x, sc = build(cells[idx_t], p, f, flip, w, h, a_.groups, planes_on)
+        p0 = p == 0
+        sign = torch.where(p0, 1.0, -1.0)
+        z = (f["res"].float() * sign + 1.0) / 2.0
+        ev = torch.where(p0, f["e0"], f["e1"]).float()
+        sd = torch.where(p0, f["s0"], f["s1"]).float()
+        te = torch.where(p0, f["t0"], f["t1"]).float()
+        return x, sc, z, ev, sd, te, f["left"].float()
+
+    # Scales that turn each score into a logit, fitted on a sample of the training positions (both points of view).
+    probe = tr_idx[np.random.permutation(len(tr_idx))[:200_000]]
+    pr = np.concatenate([probe, probe])
+    pp = torch.as_tensor(np.concatenate([np.zeros(len(probe)), np.ones(len(probe))]), device=dev).long()
+    _, _, z, ev, sd, te, _ = batch(pr, pp, 0)
+    a_eval, a_search, a_teach = fit_scale(ev, z), fit_scale(sd, z), fit_scale(te, z)
+    print(f"logit per eval unit: hand eval {a_eval:.3g} (1 logit = {1 / a_eval / 3265:.1f} territory cells), search score {a_search:.3g}, teacher {a_teach:.3g}")
+
+    net = Net(nin, a_.hidden, a_.hidden2).to(dev)
+    opt = torch.optim.Adam(net.parameters(), lr=a_.lr)
+    steps_per_epoch = max(1, (2 * len(tr_idx)) // a_.batch)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a_.lr, total_steps=a_.epochs * steps_per_epoch, pct_start=0.1)
+    bce = nn.functional.binary_cross_entropy_with_logits
+
+    def validate(model):
+        """Mean log-loss against the game result by turns left, for the net and the baselines."""
+        rows = {"net": [], "hand eval": [], "search score": [], "teacher": []}
+        lefts = []
+        model.eval()
+        with torch.no_grad():
+            for s in range(0, len(va_idx), a_.batch // 2):
+                idx = va_idx[s: s + a_.batch // 2]
+                for pv in (0, 1):
+                    p = torch.full((len(idx),), pv, device=dev, dtype=torch.long)
+                    x, sc, z, ev, sd, te, left = batch(idx, p, 0)
+                    base = a_eval * ev.clamp(-1e6, 1e6)
+                    out = {"net": base + model(x, sc), "hand eval": base, "search score": a_search * sd.clamp(-1e6, 1e6),
+                           "teacher": a_teach * te.clamp(-1e6, 1e6)}
+                    for key, lg in out.items():
+                        rows[key].append(bce(lg, z, reduction="none"))
+                    lefts.append(left)
+        model.train()
+        lefts = torch.cat(lefts)
+        res = {}
+        for key, v in rows.items():
+            v = torch.cat(v)
+            res[key] = [float(v.mean())] + [float(v[m].mean()) for m in (lefts <= 20, (lefts > 20) & (lefts <= 60), (lefts > 60) & (lefts <= 150), lefts > 150)]
+        return res
+
+    def report(res, title):
+        print(f"\n{title}\n| log-loss vs result | all | <=20 turns left | 21-60 | 61-150 | >150 |\n|---|---:|---:|---:|---:|---:|")
+        for key, v in res.items():
+            print(f"| {key} | " + " | ".join(f"{x:.4f}" for x in v) + " |")
+
+    report(validate(net), "validation before training (the net adds 0, so `net` = hand eval)")
+    best, best_state = 1e9, None
+    for epoch in range(a_.epochs):
+        perm = np.random.permutation(2 * len(tr_idx))
+        t0, tot = time.time(), 0.0
+        for s in range(steps_per_epoch):
+            sel = perm[s * a_.batch: (s + 1) * a_.batch]
+            idx, p = tr_idx[sel // 2], torch.as_tensor(sel % 2, device=dev).long()
+            flip = int(np.random.randint(8 if can_transpose else 4))
+            x, sc, z, ev, sd, te, _ = batch(idx, p, flip)
+            target = a_.lam * z + (1 - a_.lam) * torch.sigmoid(a_teach * te.clamp(-1e6, 1e6))
+            logit = a_eval * ev.clamp(-1e6, 1e6) + net(x, sc)
+            loss = bce(logit, target)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            sched.step()
+            tot += float(loss)
+        res = validate(net)
+        print(f"epoch {epoch + 1}/{a_.epochs}: train loss {tot / steps_per_epoch:.4f}, validation log-loss vs result: net {res['net'][0]:.4f} "
+              f"(hand eval {res['hand eval'][0]:.4f}), {time.time() - t0:.0f} s")
+        if res["net"][0] < best:
+            best, best_state = res["net"][0], {k: v.detach().clone() for k, v in net.state_dict().items()}
+    net.load_state_dict(best_state)
+    report(validate(net), "validation, best epoch")
+
+    os.makedirs(a_.out, exist_ok=True)
+    export(net, a_, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch)
+
+
+def export(net, args, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch):
+    sd = {k: v.detach().cpu().double().numpy().astype("<f4") for k, v in net.state_dict().items()}
+    path = f"{args.out}/nn_{w}x{h}.bin"
+    with open(path, "wb") as f:
+        f.write(struct.pack("<4sHHHHHHf", MAGIC, w, h, args.hidden, args.hidden2, args.groups, N_SCALARS, 1.0 / a_eval))
+        f.write(sd["l1.bias"].tobytes())
+        f.write(np.ascontiguousarray(sd["ls.weight"].T).tobytes())     # [scalar][h1]
+        f.write(np.ascontiguousarray(sd["l1.weight"].T).tobytes())     # [feature][h1]
+        f.write(sd["l2.bias"].tobytes())
+        f.write(np.ascontiguousarray(sd["l2.weight"].T).tobytes())     # [h1][h2]
+        f.write(sd["l3.weight"].reshape(-1).tobytes())                 # [h2]
+        f.write(sd["l3.bias"].reshape(-1).tobytes())
+    print(f"wrote {path} ({os.path.getsize(path) / 1e6:.2f} MB)")
+
+    # Test positions: records whose body cells account for both bodies (stacked segments hide cells), with the net's output (no mirroring).
+    n = w * h
+    c = a["cells"][va_idx]
+    ok = ((c >> 8 & 3) == 1).sum(1) == a["len0"][va_idx]
+    ok &= ((c >> 8 & 3) == 2).sum(1) == a["len1"][va_idx]
+    ok &= ((c & 0xFFF) == 1).sum(1) == a["nfood"][va_idx]
+    ok &= (a["len0"][va_idx] > 1) & (a["len1"][va_idx] > 1)
+    pick = va_idx[np.flatnonzero(ok)[:64]]
+    net.eval()
+    with torch.no_grad():
+        out = []
+        for pv in (0, 1):
+            p = torch.full((len(pick),), pv, device=dev, dtype=torch.long)
+            x, sc, *_ = batch(pick, p, 0)
+            out.append(net(x, sc).cpu().numpy())
+    dt = rec_dtype(n)
+    with open(f"{args.out}/nn_{w}x{h}.test", "wb") as f:
+        for pv in (0, 1):
+            for i, rec in enumerate(pick):
+                f.write(struct.pack("<Bf", pv, float(out[pv][i])))
+                f.write(a[rec: rec + 1].tobytes())
+    json.dump({"board": f"{w}x{h}", "hidden": args.hidden, "hidden2": args.hidden2, "groups": args.groups, "eval_per_logit": 1.0 / a_eval,
+               "test_positions": int(len(pick))}, open(f"{args.out}/nn_{w}x{h}.json", "w"))
+
+
+if __name__ == "__main__":
+    main()
