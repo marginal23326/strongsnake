@@ -7,6 +7,10 @@
 //! The feature definition is repeated in train.py (`build`) and has to stay in step with it: the test at the bottom feeds positions that
 //! train.py wrote, with the outputs it computed, through the code below and compares.
 //!
+//! The first layer is the cost (about 150 rows of the weight matrix are summed per position, which is memory bound), so its weights are
+//! rounded to 16 bits when the file is loaded and summed in 16 bits: the scale is chosen so that even the 2 * cells largest weights of a
+//! unit (the most features that can be active) cannot overflow. The files stay in f32.
+//!
 //! File layout (little endian): magic `SNN1`, u16 w, h, hidden1, hidden2, groups, scalars, f32 eval_per_logit; then f32 arrays
 //! b1[h1], scalar_w[scalars][h1], w1[feature][h1], b2[h2], w2[h1][h2], w3[h2], b3.
 use std::sync::OnceLock;
@@ -43,7 +47,9 @@ struct Net {
     eval_per_logit: f32,
     b1: Vec<f32>,
     scalar_w: Vec<f32>,
-    w1: Vec<f32>,
+    /// The first layer's weights, [feature][h1], rounded to i16: weight = value / w1_scale.
+    w1: Vec<i16>,
+    w1_scale: f32,
     b2: Vec<f32>,
     w2: Vec<f32>,
     w3: Vec<f32>,
@@ -75,21 +81,34 @@ fn parse(bytes: &[u8]) -> Net {
     };
     let b1 = take(h1);
     let scalar_w = take(scalars * h1);
-    let w1 = take(inputs * h1);
+    let w1_f32 = take(inputs * h1);
+    let (w1, w1_scale) = quantize(&w1_f32, h1, 2 * (w * h));
     let b2 = take(h2);
     let w2 = take(h2 * h1);
     let w3 = take(h2);
     let b3 = take(1)[0];
     assert_eq!(at, bytes.len(), "net file has the wrong size");
-    Net { w: w as i32, h: h as i32, h1, h2, rank, eval_per_logit, b1, scalar_w, w1, w2, b2, w3, b3 }
+    Net { w: w as i32, h: h as i32, h1, h2, rank, eval_per_logit, b1, scalar_w, w1, w1_scale, w2, b2, w3, b3 }
+}
+
+/// The weights as i16 and the scale: no sum of `max_active` weights of one unit can leave the i16 range.
+fn quantize(w: &[f32], h1: usize, max_active: usize) -> (Vec<i16>, f32) {
+    let mut bound = 1e-6f32;
+    for j in 0..h1 {
+        let mut col: Vec<f32> = w.iter().skip(j).step_by(h1).map(|x| x.abs()).collect();
+        col.sort_by(|a, b| b.total_cmp(a));
+        bound = bound.max(col.iter().take(max_active).sum());
+    }
+    let scale = (32000.0 / bound).min(4096.0);
+    (w.iter().map(|x| (x * scale).round() as i16).collect(), scale)
 }
 
 static NETS: OnceLock<Vec<Net>> = OnceLock::new();
 
 #[inline(always)]
-fn add_row(acc: &mut [f32], row: &[f32]) {
+fn add_row(acc: &mut [i16], row: &[i16]) {
     for (a, r) in acc.iter_mut().zip(row) {
-        *a += *r;
+        *a = a.wrapping_add(*r);
     }
 }
 
@@ -126,6 +145,8 @@ impl Net {
         let mut acc = [0f32; MAX_H1];
         let acc = &mut acc[..h1];
         acc.copy_from_slice(&self.b1);
+        let mut rows = [0i16; MAX_H1];
+        let rows = &mut rows[..h1];
 
         let never = |t: i32| if t == 0 { 1.0 } else { t.min(20) as f32 / 20.0 };
         let (my_len, en_len) = (me.body.len() as f32, enemy.body.len() as f32);
@@ -153,7 +174,7 @@ impl Net {
         let mut add = |plane: usize, cell: usize| {
             if let Some(r) = self.rank[plane] {
                 let f = r * n + cell;
-                add_row(acc, &self.w1[f * h1..(f + 1) * h1]);
+                add_row(rows, &self.w1[f * h1..(f + 1) * h1]);
             }
         };
         let cell_of = |p: snake_domain::Point| (p.y * self.w + p.x) as usize;
@@ -174,18 +195,20 @@ impl Net {
                 add(base + bucket, cell);
             }
         }
-        let mut food = grid.food;
-        while let Some(cell) = food.pop_first() {
-            add(14, cell);
-        }
-        let (mut t1, mut t2) = (*mine, *theirs);
-        while let Some(cell) = t1.pop_first() {
-            add(15, cell);
-        }
-        while let Some(cell) = t2.pop_first() {
-            add(16, cell);
+        for (plane, bits) in [(14, &grid.food), (15, mine), (16, theirs)] {
+            for (i, &word) in bits.words.iter().enumerate().take(n.div_ceil(64)) {
+                let mut word = word;
+                while word != 0 {
+                    add(plane, i * 64 + word.trailing_zeros() as usize);
+                    word &= word - 1;
+                }
+            }
         }
 
+        let inv_scale = 1.0 / self.w1_scale;
+        for (a, r) in acc.iter_mut().zip(rows.iter()) {
+            *a += *r as f32 * inv_scale;
+        }
         let h2 = self.h2;
         let mut hidden = [0f32; MAX_H2];
         let hidden = &mut hidden[..h2];
@@ -276,7 +299,8 @@ mod tests {
                 let full = evaluate(&mut grid, &me, &enemy, &cfg);
                 assert_eq!(full, hand + delta(&grid, &me, &enemy, &v, &mine, &theirs, hand), "static eval differs from the data");
                 let got = net.forward(&grid, &me, &enemy, &v, &mine, &theirs, hand);
-                assert!((got - expected).abs() <= 1e-3 * (1.0 + expected.abs()), "net output {got} but train.py computed {expected}");
+                // Rounding the weights to 16 bits moves the output by about 1e-3; a feature that differs moves it by far more.
+                assert!((got - expected).abs() <= 1e-2 + 1e-2 * expected.abs(), "net output {got} but train.py computed {expected}");
                 checked += 1;
             }
         }
