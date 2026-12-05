@@ -28,7 +28,7 @@
 #                room replaces the search's if it fills <margin> more (bench-depth/fill_variants.py, fill_solver.rs explain it); changes play, costs time only in sealed positions
 #   edges_<P>, core_<P>  territory shape from the Tron post-mortem (a1k0n): P/100 cell per edge inside each territory; dead-end branches but the
 #                longest not counted, P percent of the difference added (bench-depth/shape_variants.py explains them); change play, a few bit operations per eval
-#   nn, nn_<P>   the learned eval correction (bench-depth/nn: gen.py makes data, train.py trains, nn_variants.py explains the variant): the net's
+#   nn, nn_<P>, nn@<tag>   the learned eval correction (bench-depth/nn: gen.py makes data, train.py trains, nn_variants.py explains the variant): the net's
 #                output added to every leaf eval, in full or at P percent; needs nets in bench-depth/nn/weights; changes play, costs time per leaf
 #   patch        bench-depth/candidate.patch applied (a diff against the repo root; the file is not shipped)
 #
@@ -97,7 +97,7 @@ apply_variant() { # dir variant
     parity|parity_all|parity_sealed|sealed_*|tail_*|ratio_*) python3 territory_variants.py "$d/crates/snake-ai/src" "$2" ;;
     fill|fill_*) python3 fill_variants.py "$d/crates/snake-ai/src" "$2" ;;
     edges_*|core_*) python3 shape_variants.py "$d/crates/snake-ai/src" "$2" ;;
-    nn|nn_*) python3 nn_variants.py "$d/crates/snake-ai/src" "$2" ;;
+    nn|nn_*|nn@*) python3 nn_variants.py "$d/crates/snake-ai/src" "$2" ;;
     *) echo "unknown variant: $2" >&2; exit 1 ;;
   esac
 }

@@ -5,6 +5,7 @@
 
   nn        the net's correction added to every leaf eval, in full
   nn_<P>    the same at P percent of its size (nn_50: half the correction)
+  nn@<tag>, nn_<P>@<tag>   the nets in bench-depth/nn/weights/<tag>/ instead of the ones in bench-depth/nn/weights/ (to keep several side by side)
 
 Weights come from bench-depth/nn/weights/ (nn_<w>x<h>.bin, and the .test file next to it, which train.py writes); a board without a
 file is played as before. The engine gets src/nn.rs (bench-depth/nn/nn.rs with the weights files baked in), the files under
@@ -25,14 +26,16 @@ def swap(text, path, old, new, what):
 
 def apply(src, variant):
     percent = 100
+    variant, _, tag = variant.partition("@")
     if variant != "nn":
         head, _, arg = variant.partition("_")
         if head != "nn" or not arg.isdigit():
             sys.exit(f"unknown nn variant: {variant}")
         percent = int(arg)
-    weights = sorted(glob.glob(f"{HERE}/nn/weights/nn_*x*.bin"))
+    folder = f"{HERE}/nn/weights" + (f"/{tag}" if tag else "")
+    weights = sorted(glob.glob(f"{folder}/nn_*x*.bin"))
     if not weights:
-        sys.exit("no nets in bench-depth/nn/weights (train.py writes nn_<w>x<h>.bin there)")
+        sys.exit(f"no nets in {folder} (train.py writes nn_<w>x<h>.bin)")
     os.makedirs(f"{src}/nn_weights", exist_ok=True)
     entries, tests = [], []
     for path in weights:

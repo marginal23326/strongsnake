@@ -1,14 +1,17 @@
 # Trains the learned eval (bench-depth/nn/train.py) on the positions of an `nn-data` run, one job per board, on the Actions runner's CPU.
-# Download the result with: gh run download <id> -R <repo> -p "weights-*" -D bench-depth/nn/weights   (then move the files up one level if
-# gh nests them, commit nn_<w>x<h>.bin and .test, and use the variants `nn` / `nn_<P>` in bench-depth).
+# Download the result with: gh run download <id> -R <repo> -p "weights-*" -D w   then copy w/*/nn_* to bench-depth/nn/weights/ (or to a
+# subfolder <tag>/ to keep several side by side), commit, and use the variants `nn` / `nn_<P>` / `nn@<tag>` in bench-depth.
 name: nn-train
 
 on:
   workflow_dispatch:
     inputs:
       data_run:
-        description: "Run id of the nn-data run whose positions to train on"
+        description: "Run id(s) of the nn-data runs whose positions to train on (several: separated by spaces)"
         required: true
+      tag:
+        description: "A name for these nets, which only labels the artifact (weights-<tag>-<board>); empty = weights-<board>"
+        default: ""
       boards:
         description: "Boards to train, as a JSON list (one net each)"
         default: '["11x11","16x9"]'
@@ -47,7 +50,10 @@ jobs:
       - name: Download positions
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run download "${{ inputs.data_run }}" -R "${{ github.repository }}" -p "data-*" -D nn_data
+        run: |
+          for id in ${{ inputs.data_run }}; do
+            gh run download "$id" -R "${{ github.repository }}" -p "data-*" -D "nn_data/$id"
+          done
       - name: Train
         working-directory: bench-depth
         run: >
@@ -63,5 +69,5 @@ jobs:
           cd cand && cargo test --release -p snake-ai-cand nn
       - uses: actions/upload-artifact@v7
         with:
-          name: weights-${{ matrix.board }}
+          name: weights-${{ inputs.tag && format('{0}-', inputs.tag) || '' }}${{ matrix.board }}
           path: bench-depth/weights
