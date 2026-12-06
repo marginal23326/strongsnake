@@ -11,3 +11,6 @@
 Training options that change which positions count (all off by default; the `nn-train` workflow passes them through `extra_args`):
 `--decided-logit L --decided-keep K` (positions the teacher already calls decided, i.e. at least L logits from even, are used only K of the time),
 `--bucket-w a,b,c,d` (loss weights by turns left: <=20, 21-60, 61-150, >150), `--skip-early T` (no training on turns before T).
+
+Optimizer-side options (off by default): `--lam-end X` (move `--lam` linearly to X over the training), `--ema D` (validate and export a moving average of the
+weights), `--wd W` (AdamW weight decay on the weight matrices).

@@ -196,6 +196,11 @@ def main():
                     help="positions whose teacher score is at least this many logits from even (4 = a 98%% win) count as decided and only a fraction "
                          "--decided-keep of them is used per epoch (0 = off)")
     ap.add_argument("--decided-keep", type=float, default=0.3, help="fraction of decided positions kept per epoch")
+    ap.add_argument("--lam-end", type=float, default=-1.0,
+                    help="move --lam linearly to this value over the training (-1 = keep --lam); Stockfish's trainer does the same with its result/score blend")
+    ap.add_argument("--ema", type=float, default=0.0,
+                    help="validate and export an exponential moving average of the weights, with this decay per step (e.g. 0.999; 0 = off)")
+    ap.add_argument("--wd", type=float, default=0.0, help="decoupled weight decay on the weight matrices (AdamW; 0 = plain Adam)")
     ap.add_argument("--bucket-w", default="1,1,1,1",
                     help="loss weight of positions with <=20, 21-60, 61-150, >150 turns left (the buckets of the validation table); 1,1,1,1 = all alike")
     ap.add_argument("--val-every", type=int, default=25, help="every this many games, one goes to validation")
@@ -264,7 +269,13 @@ def main():
         print(f"--bucket-w {bucket_w}: loss weights for <=20 / 21-60 / 61-150 / >150 turns left")
 
     net = Net(nin, a_.hidden, a_.hidden2, n_scalars).to(dev)
-    opt = torch.optim.Adam(net.parameters(), lr=a_.lr)
+    if a_.wd > 0:
+        decay = [net.l1.weight, net.ls.weight, net.l2.weight]
+        keep = [net.l1.bias, net.l2.bias, net.l3.weight, net.l3.bias]
+        opt = torch.optim.AdamW([{"params": decay, "weight_decay": a_.wd}, {"params": keep, "weight_decay": 0.0}], lr=a_.lr)
+    else:
+        opt = torch.optim.Adam(net.parameters(), lr=a_.lr)
+    ema_net = copy.deepcopy(net) if a_.ema > 0 else None
     steps_per_epoch = max(1, (2 * epoch_n) // a_.batch)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a_.lr, total_steps=a_.epochs * steps_per_epoch, pct_start=0.1)
     bce = nn.functional.binary_cross_entropy_with_logits
@@ -310,7 +321,8 @@ def main():
             idx, p = ep_idx[sel // 2], torch.as_tensor(sel % 2, device=dev).long()
             flip = int(np.random.randint(8 if can_transpose else 4))
             x, sc, z, ev, sd, te, left = batch(idx, p, flip)
-            target = a_.lam * z + (1 - a_.lam) * torch.sigmoid(a_teach * te.clamp(-1e6, 1e6))
+            lam = a_.lam if a_.lam_end < 0 else a_.lam + (a_.lam_end - a_.lam) * (epoch * steps_per_epoch + s) / (a_.epochs * steps_per_epoch)
+            target = lam * z + (1 - lam) * torch.sigmoid(a_teach * te.clamp(-1e6, 1e6))
             logit = a_eval * ev.clamp(-1e6, 1e6) + net(x, sc)
             if weighted:
                 wt = bucket_w_t[(left > 20).long() + (left > 60).long() + (left > 150).long()]
@@ -321,12 +333,18 @@ def main():
             loss.backward()
             opt.step()
             sched.step()
+            if ema_net is not None:
+                step = epoch * steps_per_epoch + s
+                d = min(a_.ema, (1 + step) / (10 + step))
+                with torch.no_grad():
+                    for pe, pn in zip(ema_net.parameters(), net.parameters()):
+                        pe.mul_(d).add_(pn.detach(), alpha=1 - d)
             tot += float(loss)
-        res = validate(net)
+        res = validate(ema_net if ema_net is not None else net)
         print(f"epoch {epoch + 1}/{a_.epochs}: train loss {tot / steps_per_epoch:.4f}, validation log-loss vs result: net {res['net'][0]:.4f} "
               f"(hand eval {res['hand eval'][0]:.4f}), {time.time() - t0:.0f} s")
         if res["net"][0] < best:
-            best, best_state = res["net"][0], {k: v.detach().clone() for k, v in net.state_dict().items()}
+            best, best_state = res["net"][0], {k: v.detach().clone() for k, v in (ema_net if ema_net is not None else net).state_dict().items()}
     net.load_state_dict(best_state)
     report(validate(net), "validation, best epoch")
 
