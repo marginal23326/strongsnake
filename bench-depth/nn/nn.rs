@@ -13,6 +13,12 @@
 //!
 //! File layout (little endian): magic `SNN1`, u16 w, h, hidden1, hidden2, groups, scalars (12 or 16), f32 eval_per_logit; then f32 arrays
 //! b1[h1], scalar_w[scalars][h1], w1[feature][h1], b2[h2], w2[h1][h2], w3[h2], b3.
+//!
+//! `SNN2` is the same header followed by u16 buckets (nb), u16 linear (0 or 1) and nb - 1 u16 edges, and then
+//! b1[h1], scalar_w[scalars][h1], w1[feature][h1 + lw], (linear only: lin_s[scalars][nb]), b2[nb][h2], w2[nb][h1][h2], w3[nb][h2], b3[nb]
+//! with lw = nb when linear (the extra columns of w1 are the linear path: one per bucket, rounded with the same scale) and 0 otherwise.
+//! The bucket of a position is the number of edges that the total length of the two snakes is at or above; only that bucket's upper layers (and
+//! linear column) are used. `SNN1` is nb = 1 without the linear path.
 use std::{cell::Cell, sync::OnceLock};
 
 use crate::{bitboard::BitBoard, grid::Grid, model::AgentState, voronoi::VoronoiResult};
@@ -34,6 +40,7 @@ const BODY_EDGES: [i32; 5] = [2, 3, 5, 8, 13];
 const GROUP_PLANES: [(u16, &[usize]); 4] = [(1, &[0, 1]), (2, &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]), (4, &[14]), (8, &[15, 16])];
 const MAX_H1: usize = 512;
 const MAX_H2: usize = 64;
+const MAX_NB: usize = 16;
 
 /// (width, height, file) of every net the engine knows. Filled in by nn_variants.py.
 const WEIGHTS: &[(i32, i32, &[u8])] = &[
@@ -46,22 +53,29 @@ struct Net {
     h1: usize,
     h2: usize,
     n_scalars: usize,
+    /// Phase buckets (see the file layout), the total length at which each starts, and how many extra columns the first layer has for the linear path.
+    nb: usize,
+    edges: Vec<i32>,
+    lw: usize,
+    /// The linear path's weights for the dense numbers, [scalar][bucket] (empty without the linear path).
+    lin_s: Vec<f32>,
     /// Row of the weight matrix for each plane (None: the plane is switched off).
     rank: [Option<usize>; N_PLANES],
     eval_per_logit: f32,
     b1: Vec<f32>,
     scalar_w: Vec<f32>,
-    /// The first layer's weights, [feature][h1], rounded to i16: weight = value / w1_scale.
+    /// The first layer's weights, [feature][h1 + lw], rounded to i16: weight = value / w1_scale.
     w1: Vec<i16>,
     w1_scale: f32,
     b2: Vec<f32>,
     w2: Vec<f32>,
     w3: Vec<f32>,
-    b3: f32,
+    b3: Vec<f32>,
 }
 
 fn parse(bytes: &[u8]) -> Net {
-    assert_eq!(&bytes[0..4], b"SNN1", "bad net file");
+    let new = &bytes[0..4] == b"SNN2";
+    assert!(new || &bytes[0..4] == b"SNN1", "bad net file");
     let u16_at = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]) as usize;
     let (w, h, h1, h2, groups, scalars) = (u16_at(4), u16_at(6), u16_at(8), u16_at(10), u16_at(12) as u16, u16_at(14));
     assert!((scalars == N_SCALARS || scalars == N_SCALARS_2) && h1 % 8 == 0 && h1 <= MAX_H1 && h2 % 8 == 0 && h2 <= MAX_H2, "net file does not fit this engine");
@@ -77,7 +91,15 @@ fn parse(bytes: &[u8]) -> Net {
         }
     }
     let inputs = next * w * h;
-    let mut at = 20;
+    let (mut nb, mut linear, mut edges, mut at) = (1, false, vec![], 20);
+    if new {
+        nb = u16_at(20);
+        linear = u16_at(22) != 0;
+        edges = (0..nb - 1).map(|i| u16_at(24 + 2 * i) as i32).collect();
+        at = 24 + 2 * (nb - 1);
+    }
+    assert!(nb >= 1 && nb <= MAX_NB, "net file does not fit this engine");
+    let lw = if linear { nb } else { 0 };
     let mut take = |count: usize| {
         let v: Vec<f32> = bytes[at..at + 4 * count].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         at += 4 * count;
@@ -85,21 +107,22 @@ fn parse(bytes: &[u8]) -> Net {
     };
     let b1 = take(h1);
     let scalar_w = take(scalars * h1);
-    let w1_f32 = take(inputs * h1);
-    let (w1, w1_scale) = quantize(&w1_f32, h1, 2 * (w * h));
-    let b2 = take(h2);
-    let w2 = take(h2 * h1);
-    let w3 = take(h2);
-    let b3 = take(1)[0];
+    let w1_f32 = take(inputs * (h1 + lw));
+    let (w1, w1_scale) = quantize(&w1_f32, h1 + lw, 2 * (w * h));
+    let lin_s = take(if linear { scalars * nb } else { 0 });
+    let b2 = take(nb * h2);
+    let w2 = take(nb * h2 * h1);
+    let w3 = take(nb * h2);
+    let b3 = take(nb);
     assert_eq!(at, bytes.len(), "net file has the wrong size");
-    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, rank, eval_per_logit, b1, scalar_w, w1, w1_scale, w2, b2, w3, b3 }
+    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, nb, edges, lw, lin_s, rank, eval_per_logit, b1, scalar_w, w1, w1_scale, w2, b2, w3, b3 }
 }
 
-/// The weights as i16 and the scale: no sum of `max_active` weights of one unit can leave the i16 range.
-fn quantize(w: &[f32], h1: usize, max_active: usize) -> (Vec<i16>, f32) {
+/// The weights as i16 and the scale: no sum of `max_active` weights of one column (`stride` columns per feature) can leave the i16 range.
+fn quantize(w: &[f32], stride: usize, max_active: usize) -> (Vec<i16>, f32) {
     let mut bound = 1e-6f32;
-    for j in 0..h1 {
-        let mut col: Vec<f32> = w.iter().skip(j).step_by(h1).map(|x| x.abs()).collect();
+    for j in 0..stride {
+        let mut col: Vec<f32> = w.iter().skip(j).step_by(stride).map(|x| x.abs()).collect();
         col.sort_by(|a, b| b.total_cmp(a));
         bound = bound.max(col.iter().take(max_active).sum());
     }
@@ -162,13 +185,14 @@ impl Net {
         let mut acc = [0f32; MAX_H1];
         let acc = &mut acc[..h1];
         acc.copy_from_slice(&self.b1);
-        let mut rows = [0i16; MAX_H1];
-        let rows = &mut rows[..h1];
+        let stride = h1 + self.lw;
+        let mut rows = [0i16; MAX_H1 + MAX_NB];
+        let rows = &mut rows[..stride];
 
         let mut add = |plane: usize, cell: usize| {
             if let Some(r) = self.rank[plane] {
                 let f = r * n + cell;
-                add_row(rows, &self.w1[f * h1..(f + 1) * h1]);
+                add_row(rows, &self.w1[f * stride..(f + 1) * stride]);
             }
         };
         let cell_of = |p: snake_domain::Point| (p.y * self.w + p.x) as usize;
@@ -258,21 +282,31 @@ impl Net {
         for (a, r) in acc.iter_mut().zip(rows.iter()) {
             *a += *r as f32 * inv_scale;
         }
+        // The phase bucket picks the upper layers (and the linear column).
+        let total = me.body.len() as i32 + enemy.body.len() as i32;
+        let bk = self.edges.iter().filter(|&&e| total >= e).count();
         let h2 = self.h2;
         let mut hidden = [0f32; MAX_H2];
         let hidden = &mut hidden[..h2];
-        hidden.copy_from_slice(&self.b2);
+        hidden.copy_from_slice(&self.b2[bk * h2..(bk + 1) * h2]);
+        let w2 = &self.w2[bk * h1 * h2..(bk + 1) * h1 * h2];
         for (i, a) in acc.iter().enumerate() {
             let a = a.clamp(0.0, 1.0);
             if a != 0.0 {
-                for (o, w) in hidden.iter_mut().zip(&self.w2[i * h2..(i + 1) * h2]) {
+                for (o, w) in hidden.iter_mut().zip(&w2[i * h2..(i + 1) * h2]) {
                     *o += a * w;
                 }
             }
         }
-        let mut out = self.b3;
-        for (o, w) in hidden.iter().zip(&self.w3) {
+        let mut out = self.b3[bk];
+        for (o, w) in hidden.iter().zip(&self.w3[bk * h2..(bk + 1) * h2]) {
             out += w * o.clamp(0.0, 1.0);
+        }
+        if self.lw > 0 {
+            out += rows[h1 + bk] as f32 * inv_scale;
+            for (s, &x) in scalars.iter().take(self.n_scalars).enumerate() {
+                out += self.lin_s[s * self.nb + bk] * x;
+            }
         }
         out
     }

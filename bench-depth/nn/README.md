@@ -7,3 +7,8 @@
 3. Commit the files to `bench-depth/nn/weights/`, then bench the variants `nn` and `nn_<P>` (P percent of the correction) with `bench-depth`.
 
 `nn.rs` is the engine side (copied into the engine by `nn_variants.py`); its features must stay in step with `build` in `train.py`.
+
+Net shape options (off by default; pass them through the `extra_args` box of the `nn-train` workflow): `--buckets B` gives each of B game phases its own
+two upper layers (the phase is the total length of the two snakes, cut at quantiles of the training data; the engine picks one set per position, so
+the cost is the same), and `--linear` adds a direct linear path from the cells and the dense numbers to the output, per bucket. Either one writes the
+`SNN2` file layout (`nn.rs` describes it and still reads `SNN1`, so older nets keep working).

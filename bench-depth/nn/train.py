@@ -36,7 +36,8 @@ N_SCALARS_2 = 16
 UNIT_SCALE = 65300.0                    # 20 territory cells (the eval's unit is 3265)
 BODY_EDGES = [2, 3, 5, 8, 13]           # ttl 1 | 2 | 3-4 | 5-7 | 8-12 | 13+
 GROUP_PLANES = {1: [0, 1], 2: list(range(2, 14)), 4: [14], 8: [15, 16]}
-MAGIC = b"SNN1"
+MAGIC = b"SNN1"                         # one set of dense layers, no linear path
+MAGIC2 = b"SNN2"                        # output buckets and/or the linear path (see nn.rs for the layout)
 
 
 def rec_dtype(n):
@@ -138,20 +139,48 @@ def build(cells, p, f, flip, w, h, groups, planes_on, n_scalars=N_SCALARS):
 
 
 class Net(nn.Module):
-    def __init__(self, nin, h1, h2, n_scalars=N_SCALARS):
+    """Sparse cells and dense numbers -> h1 clipped units (shared) -> h2 clipped units -> 1. With `edges` (the game phase: the total length of
+    the two snakes, cut at these values) there is one set of the two upper layers per phase bucket, and the phase picks the set, as Stockfish's
+    layer stacks do by piece count. With `linear` the output also gets a plain sum of per-cell weights and per-number weights (one set per bucket),
+    which lets the net say simple additive things without squeezing them through the h1 units (Stockfish's PSQT skip)."""
+
+    def __init__(self, nin, h1, h2, n_scalars=N_SCALARS, edges=(), linear=False):
         super().__init__()
+        self.nb, self.h2, self.linear = len(edges) + 1, h2, linear
+        self.register_buffer("edges", torch.tensor(list(edges), dtype=torch.float32))
         self.l1 = nn.Linear(nin, h1)
         self.ls = nn.Linear(n_scalars, h1, bias=False)
-        self.l2 = nn.Linear(h1, h2)
-        self.l3 = nn.Linear(h2, 1)
+        self.l2 = nn.Linear(h1, self.nb * h2)
+        self.l3 = nn.Linear(h2, self.nb)                    # weight[bucket][h2], bias[bucket]
         nn.init.constant_(self.l1.bias, 0.5)
         nn.init.zeros_(self.l3.weight)
         nn.init.zeros_(self.l3.bias)
+        if linear:
+            self.lin = nn.Linear(nin, self.nb, bias=False)
+            self.lins = nn.Linear(n_scalars, self.nb, bias=False)
+            nn.init.zeros_(self.lin.weight)
+            nn.init.zeros_(self.lins.weight)
+
+    def bucket(self, sc):
+        """Phase bucket of each position: the number of edges the total length is at or above (sc[:, 0] and sc[:, 1] are the lengths over 50)."""
+        total = ((sc[:, 0] + sc[:, 1]) * 50.0).round()
+        return (total[:, None] >= self.edges[None, :]).sum(1)
 
     def forward(self, x, sc):
         a1 = (self.l1(x) + self.ls(sc)).clamp(0, 1)
         a2 = self.l2(a1).clamp(0, 1)
-        return self.l3(a2).squeeze(-1)
+        if self.nb == 1 and not self.linear:
+            return self.l3(a2).squeeze(-1)
+        bk = self.bucket(sc)[:, None]
+        out = ((a2.view(-1, self.nb, self.h2) * self.l3.weight).sum(2) + self.l3.bias).gather(1, bk).squeeze(1)
+        if self.linear:
+            out = out + (self.lin(x) + self.lins(sc)).gather(1, bk).squeeze(1)
+        return out
+
+
+def first_layer(net):
+    """The rows the engine rounds to 16 bits together: the h1 units and, with the linear path, one more row per bucket. (rows, features)"""
+    return torch.cat([net.l1.weight, net.lin.weight]) if net.linear else net.l1.weight
 
 
 def fit_scale(score, z):
@@ -186,6 +215,8 @@ def main():
     ap.add_argument("--hidden2", type=int, default=32)
     ap.add_argument("--groups", type=int, default=15, help="input groups (sum of: 1 heads, 2 bodies, 4 food, 8 territory)")
     ap.add_argument("--features", type=int, default=1, choices=[1, 2], help="dense numbers: 1 = the original 12, 2 = 16 (+ head distance, safe moves, unreachable cells)")
+    ap.add_argument("--buckets", type=int, default=1, help="phase buckets, each with its own two upper layers; the edges are quantiles of the total length of the two snakes (1 = one set)")
+    ap.add_argument("--linear", action="store_true", help="add a direct linear path from the cells and the dense numbers to the output")
     ap.add_argument("--epochs", type=int, default=6)
     ap.add_argument("--batch", type=int, default=16384)
     ap.add_argument("--lr", type=float, default=2e-3)
@@ -235,7 +266,13 @@ def main():
     a_eval, a_search, a_teach = fit_scale(ev, z), fit_scale(sd, z), fit_scale(te, z)
     print(f"logit per eval unit: hand eval {a_eval:.3g} (1 logit = {1 / a_eval / 3265:.1f} territory cells), search score {a_search:.3g}, teacher {a_teach:.3g}")
 
-    net = Net(nin, a_.hidden, a_.hidden2, n_scalars).to(dev)
+    edges = []
+    if a_.buckets > 1:
+        total = (a["len0"][tr_idx].astype(np.int64) + a["len1"][tr_idx]).astype(np.float64)
+        edges = sorted(set(int(v) for v in np.quantile(total, [k / a_.buckets for k in range(1, a_.buckets)]).round()))
+        edges = [e for e in edges if e > total.min()]
+        print(f"--buckets {a_.buckets}: total snake length cut at {edges}")
+    net = Net(nin, a_.hidden, a_.hidden2, n_scalars, edges, a_.linear).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=a_.lr)
     steps_per_epoch = max(1, (2 * len(tr_idx)) // a_.batch)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a_.lr, total_steps=a_.epochs * steps_per_epoch, pct_start=0.1)
@@ -300,11 +337,13 @@ def main():
     # What the engine will do to the first layer (nn.rs `quantize`): round it to 16 bits with a scale that keeps the 2 * cells largest weights of
     # a unit from overflowing. Large weights mean a coarse scale and so a noisier net.
     with torch.no_grad():
-        w1 = net.l1.weight.abs().cpu().double()
+        w1 = first_layer(net).abs().cpu().double()
         bound = w1.topk(min(2 * n, w1.shape[1]), dim=1).values.sum(1).max().clamp(min=1e-6)
         scale = min(32000.0 / float(bound), 4096.0)
-        g = (net.l2.weight.abs() * net.l3.weight.abs().t()).sum(0).cpu().double()
+        g = (net.l2.weight.view(net.nb, net.h2, -1).abs() * net.l3.weight.abs()[:, :, None]).sum(1).cpu().double().max(0).values    # the worst bucket
         noise = float(((g * math.sqrt(1 / 12) * math.sqrt(n) / scale) ** 2).sum().sqrt())
+        if net.linear:
+            noise = math.sqrt(noise ** 2 + (math.sqrt(1 / 12) * math.sqrt(n) / scale) ** 2)
     print(f"engine rounding of the first layer: largest weight {float(w1.max()):.2f}, scale {scale:.0f}, output noise about {noise:.4f} logits (1 sigma)")
 
     os.makedirs(a_.out, exist_ok=True)
@@ -314,15 +353,23 @@ def main():
 def export(net, args, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch, w1_scale):
     sd = {k: v.detach().cpu().double().numpy().astype("<f4") for k, v in net.state_dict().items()}
     path = f"{args.out}/nn_{w}x{h}.bin"
+    nb, h1, h2 = net.nb, args.hidden, args.hidden2
     with open(path, "wb") as f:
-        f.write(struct.pack("<4sHHHHHHf", MAGIC, w, h, args.hidden, args.hidden2, args.groups, N_SCALARS_2 if args.features == 2 else N_SCALARS, 1.0 / a_eval))
+        new = nb > 1 or net.linear
+        f.write(struct.pack("<4sHHHHHHf", MAGIC2 if new else MAGIC, w, h, h1, h2, args.groups, N_SCALARS_2 if args.features == 2 else N_SCALARS, 1.0 / a_eval))
+        if new:
+            f.write(struct.pack("<HH", nb, int(net.linear)))
+            f.write(struct.pack(f"<{nb - 1}H", *[int(e) for e in net.edges.tolist()]))
         f.write(sd["l1.bias"].tobytes())
         f.write(np.ascontiguousarray(sd["ls.weight"].T).tobytes())     # [scalar][h1]
-        f.write(np.ascontiguousarray(sd["l1.weight"].T).tobytes())     # [feature][h1]
-        f.write(sd["l2.bias"].tobytes())
-        f.write(np.ascontiguousarray(sd["l2.weight"].T).tobytes())     # [h1][h2]
-        f.write(sd["l3.weight"].reshape(-1).tobytes())                 # [h2]
-        f.write(sd["l3.bias"].reshape(-1).tobytes())
+        first = torch.cat([net.l1.weight, net.lin.weight]) if net.linear else net.l1.weight
+        f.write(np.ascontiguousarray(first.detach().cpu().double().numpy().astype("<f4").T).tobytes())     # [feature][h1 (+ nb with the linear path)]
+        if net.linear:
+            f.write(np.ascontiguousarray(sd["lins.weight"].T).tobytes())                                   # [scalar][bucket]
+        f.write(sd["l2.bias"].tobytes())                                                                   # [bucket][h2]
+        f.write(np.ascontiguousarray(sd["l2.weight"].reshape(nb, h2, h1).transpose(0, 2, 1)).tobytes())  # [bucket][h1][h2]
+        f.write(sd["l3.weight"].reshape(-1).tobytes())                 # [bucket][h2]
+        f.write(sd["l3.bias"].reshape(-1).tobytes())                   # [bucket]
     print(f"wrote {path} ({os.path.getsize(path) / 1e6:.2f} MB)")
 
     # Test positions: records whose body cells account for both bodies (stacked segments hide cells), with the net's output (no mirroring).
@@ -338,6 +385,8 @@ def export(net, args, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch, w1_
     qnet = copy.deepcopy(net).eval()
     with torch.no_grad():
         qnet.l1.weight.copy_((qnet.l1.weight * w1_scale).round() / w1_scale)
+        if qnet.linear:
+            qnet.lin.weight.copy_((qnet.lin.weight * w1_scale).round() / w1_scale)
         out = []
         for pv in (0, 1):
             p = torch.full((len(pick),), pv, device=dev, dtype=torch.long)
@@ -349,7 +398,7 @@ def export(net, args, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch, w1_
             for i, rec in enumerate(pick):
                 f.write(struct.pack("<Bf", pv, float(out[pv][i])))
                 f.write(a[rec: rec + 1].tobytes())
-    json.dump({"board": f"{w}x{h}", "hidden": args.hidden, "hidden2": args.hidden2, "groups": args.groups, "features": args.features, "eval_per_logit": 1.0 / a_eval,
+    json.dump({"board": f"{w}x{h}", "buckets": nb, "linear": net.linear, "hidden": args.hidden, "hidden2": args.hidden2, "groups": args.groups, "features": args.features, "eval_per_logit": 1.0 / a_eval,
                "test_positions": int(len(pick))}, open(f"{args.out}/nn_{w}x{h}.json", "w"))
 
 
