@@ -11,7 +11,7 @@
 //! rounded to 16 bits when the file is loaded and summed in 16 bits: the scale is chosen so that even the 2 * cells largest weights of a
 //! unit (the most features that can be active) cannot overflow. The files stay in f32.
 //!
-//! File layout (little endian): magic `SNN1`, u16 w, h, hidden1, hidden2, groups, scalars, f32 eval_per_logit; then f32 arrays
+//! File layout (little endian): magic `SNN1`, u16 w, h, hidden1, hidden2, groups, scalars (12 or 16), f32 eval_per_logit; then f32 arrays
 //! b1[h1], scalar_w[scalars][h1], w1[feature][h1], b2[h2], w2[h1][h2], w3[h2], b3.
 use std::{cell::Cell, sync::OnceLock};
 
@@ -22,7 +22,10 @@ const NN_PERCENT: i32 = 100;
 /// The correction never moves the score by more than this (100 territory cells at the default unit).
 const NN_CAP: f32 = 326_500.0;
 
+/// Dense numbers fed to the net: 12 (feature set 1) or 16 (feature set 2: + distance between the heads, safe moves of each head, cells
+/// that hold no snake and belong to neither territory); the file says which.
 const N_SCALARS: usize = 12;
+const N_SCALARS_2: usize = 16;
 const N_PLANES: usize = 17;
 const UNIT_SCALE: f32 = 65_300.0;
 /// Turns until a body segment frees its cell: 1 | 2 | 3-4 | 5-7 | 8-12 | 13+ (bucket = number of edges <= ttl).
@@ -42,6 +45,7 @@ struct Net {
     h: i32,
     h1: usize,
     h2: usize,
+    n_scalars: usize,
     /// Row of the weight matrix for each plane (None: the plane is switched off).
     rank: [Option<usize>; N_PLANES],
     eval_per_logit: f32,
@@ -60,7 +64,7 @@ fn parse(bytes: &[u8]) -> Net {
     assert_eq!(&bytes[0..4], b"SNN1", "bad net file");
     let u16_at = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]) as usize;
     let (w, h, h1, h2, groups, scalars) = (u16_at(4), u16_at(6), u16_at(8), u16_at(10), u16_at(12) as u16, u16_at(14));
-    assert!(scalars == N_SCALARS && h1 % 8 == 0 && h1 <= MAX_H1 && h2 % 8 == 0 && h2 <= MAX_H2, "net file does not fit this engine");
+    assert!((scalars == N_SCALARS || scalars == N_SCALARS_2) && h1 % 8 == 0 && h1 <= MAX_H1 && h2 % 8 == 0 && h2 <= MAX_H2, "net file does not fit this engine");
     let eval_per_logit = f32::from_le_bytes(bytes[16..20].try_into().unwrap());
     let mut rank = [None; N_PLANES];
     let mut next = 0;
@@ -88,7 +92,7 @@ fn parse(bytes: &[u8]) -> Net {
     let w3 = take(h2);
     let b3 = take(1)[0];
     assert_eq!(at, bytes.len(), "net file has the wrong size");
-    Net { w: w as i32, h: h as i32, h1, h2, rank, eval_per_logit, b1, scalar_w, w1, w1_scale, w2, b2, w3, b3 }
+    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, rank, eval_per_logit, b1, scalar_w, w1, w1_scale, w2, b2, w3, b3 }
 }
 
 /// The weights as i16 and the scale: no sum of `max_active` weights of one unit can leave the i16 range.
@@ -161,10 +165,56 @@ impl Net {
         let mut rows = [0i16; MAX_H1];
         let rows = &mut rows[..h1];
 
-        let never = |t: i32| if t == 0 { 1.0 } else { t.min(20) as f32 / 20.0 };
+        let mut add = |plane: usize, cell: usize| {
+            if let Some(r) = self.rank[plane] {
+                let f = r * n + cell;
+                add_row(rows, &self.w1[f * h1..(f + 1) * h1]);
+            }
+        };
+        let cell_of = |p: snake_domain::Point| (p.y * self.w + p.x) as usize;
+        add(0, cell_of(me.body.head()));
+        add(1, cell_of(enemy.body.head()));
+        // Cells a head cannot step into next turn (a segment that frees its cell this turn is not one), and every cell that holds a snake.
+        let mut blocked = BitBoard::<W, N>::empty();
+        let mut occupied = BitBoard::<W, N>::empty();
+        for head in [me.body.head(), enemy.body.head()] {
+            blocked.set(cell_of(head));
+            occupied.set(cell_of(head));
+        }
+        // Bodies from the tail up, so where segments are stacked the one that frees the cell last is the one that counts.
+        for (snake, base) in [(me, 2usize), (enemy, 8usize)] {
+            let len = snake.body.len();
+            let mut seen = BitBoard::<W, N>::empty();
+            for k in (1..len).rev() {
+                let cell = cell_of(snake.body.get(k));
+                if seen.get(cell) {
+                    continue;
+                }
+                seen.set(cell);
+                let ttl = (len - k) as i32;
+                occupied.set(cell);
+                if ttl > 1 {
+                    blocked.set(cell);
+                }
+                let bucket = BODY_EDGES.iter().filter(|&&e| e <= ttl).count();
+                add(base + bucket, cell);
+            }
+        }
+        for (plane, bits) in [(14, &grid.food), (15, mine), (16, theirs)] {
+            for (i, &word) in bits.words.iter().enumerate().take(n.div_ceil(64)) {
+                let mut word = word;
+                while word != 0 {
+                    add(plane, i * 64 + word.trailing_zeros() as usize);
+                    word &= word - 1;
+                }
+            }
+        }
+
+        let wide = self.n_scalars > N_SCALARS;
         let (my_len, en_len) = (me.body.len() as f32, enemy.body.len() as f32);
         let (my_t, en_t) = (v.my_count as f32, v.enemy_count as f32);
-        let scalars = [
+        let never = |t: i32| if t == 0 { 1.0 } else { t.min(20) as f32 / 20.0 };
+        let mut scalars = [
             my_len / 50.0,
             en_len / 50.0,
             ((my_len - en_len) / 10.0).clamp(-3.0, 3.0),
@@ -177,44 +227,30 @@ impl Net {
             never(v.en_food_turn),
             (hand as f32 / UNIT_SCALE).clamp(-6.0, 6.0) / 6.0,
             grid.food.count_ones() as f32 / 10.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
         ];
-        for (s, &x) in scalars.iter().enumerate() {
+        if wide {
+            let (a, b) = (me.body.head(), enemy.body.head());
+            let moves = |p: snake_domain::Point| {
+                [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                    .into_iter()
+                    .filter(|&(dx, dy)| {
+                        let (x, y) = (p.x + dx, p.y + dy);
+                        x >= 0 && y >= 0 && x < self.w && y < self.h && !blocked.get((y * self.w + x) as usize)
+                    })
+                    .count() as f32
+            };
+            scalars[12] = ((a.x - b.x).abs() + (a.y - b.y).abs()) as f32 / (self.w + self.h - 2) as f32;
+            scalars[13] = moves(a) / 3.0;
+            scalars[14] = moves(b) / 3.0;
+            scalars[15] = (n as u32 - (occupied | *mine | *theirs).count_ones()) as f32 / n as f32;
+        }
+        for (s, &x) in scalars.iter().take(self.n_scalars).enumerate() {
             for (a, w) in acc.iter_mut().zip(&self.scalar_w[s * h1..(s + 1) * h1]) {
                 *a += w * x;
-            }
-        }
-
-        let mut add = |plane: usize, cell: usize| {
-            if let Some(r) = self.rank[plane] {
-                let f = r * n + cell;
-                add_row(rows, &self.w1[f * h1..(f + 1) * h1]);
-            }
-        };
-        let cell_of = |p: snake_domain::Point| (p.y * self.w + p.x) as usize;
-        add(0, cell_of(me.body.head()));
-        add(1, cell_of(enemy.body.head()));
-        // Bodies from the tail up, so where segments are stacked the one that frees the cell last is the one that counts.
-        for (snake, base) in [(me, 2usize), (enemy, 8usize)] {
-            let len = snake.body.len();
-            let mut seen = BitBoard::<W, N>::empty();
-            for k in (1..len).rev() {
-                let cell = cell_of(snake.body.get(k));
-                if seen.get(cell) {
-                    continue;
-                }
-                seen.set(cell);
-                let ttl = (len - k) as i32;
-                let bucket = BODY_EDGES.iter().filter(|&&e| e <= ttl).count();
-                add(base + bucket, cell);
-            }
-        }
-        for (plane, bits) in [(14, &grid.food), (15, mine), (16, theirs)] {
-            for (i, &word) in bits.words.iter().enumerate().take(n.div_ceil(64)) {
-                let mut word = word;
-                while word != 0 {
-                    add(plane, i * 64 + word.trailing_zeros() as usize);
-                    word &= word - 1;
-                }
             }
         }
 

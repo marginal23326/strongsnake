@@ -21,6 +21,9 @@ on:
       groups:
         description: "Input groups, the sum of: 1 heads, 2 bodies, 4 food, 8 territory (15 = all)"
         default: "15"
+      features:
+        description: "Dense numbers fed to the net: 1 = the original 12, 2 = 16 (adds head distance, safe moves of each head, unreachable cells)"
+        default: "1"
       epochs:
         description: "Passes over the data"
         default: "6"
@@ -58,7 +61,7 @@ jobs:
         working-directory: bench-depth
         run: >
           python3 nn/train.py --data ../nn_data --board "${{ matrix.board }}" --out weights --hidden "${{ inputs.hidden }}" --groups "${{ inputs.groups }}"
-          --epochs "${{ inputs.epochs }}" --lam "${{ inputs.lam }}" --max-pos "${{ inputs.max_pos }}" | tee -a "$GITHUB_STEP_SUMMARY"
+          --features "${{ inputs.features }}" --epochs "${{ inputs.epochs }}" --lam "${{ inputs.lam }}" --max-pos "${{ inputs.max_pos }}" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Check that the engine computes what train.py computed
         working-directory: bench-depth
         run: |

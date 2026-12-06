@@ -27,10 +27,12 @@ import argparse, glob, gzip, json, math, os, struct, sys, time
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 HEADER = 44
 N_PLANES = 17
-N_SCALARS = 12
+N_SCALARS = 12                          # feature set 1; feature set 2 adds four more (see build)
+N_SCALARS_2 = 16
 UNIT_SCALE = 65300.0                    # 20 territory cells (the eval's unit is 3265)
 BODY_EDGES = [2, 3, 5, 8, 13]           # ttl 1 | 2 | 3-4 | 5-7 | 8-12 | 13+
 GROUP_PLANES = {1: [0, 1], 2: list(range(2, 14)), 4: [14], 8: [15, 16]}
@@ -73,7 +75,7 @@ def load(paths, w, h, max_pos):
     return a, game
 
 
-def build(cells, p, f, flip, w, h, groups, planes_on):
+def build(cells, p, f, flip, w, h, groups, planes_on, n_scalars=N_SCALARS):
     """Input planes and scalars for a batch. `cells` is (B, N) int; `p` (B,) is 0 when snake 0 is "me", 1 otherwise; `f` holds the header columns."""
     B = cells.shape[0]
     n = w * h
@@ -118,14 +120,28 @@ def build(cells, p, f, flip, w, h, groups, planes_on):
         my_t / n, en_t / n, (my_t - en_t) / n, never(ft_my), never(ft_en),
         (ev / UNIT_SCALE).clamp(-6, 6) / 6.0, f["nfood"].float() / 10.0,
     ], 1)
+    if n_scalars > N_SCALARS:
+        # Feature set 2: distance between the heads, safe moves of each head (a neighbour that is on the board and holds no segment that
+        # stays), and the cells that hold no snake and belong to neither territory (pockets nobody can reach). nn.rs computes the same numbers.
+        ttl_my, ttl_en = my_len[:, None] - k, en_len[:, None] - k
+        blocked = (mine & (ttl_my > 1)) | (theirs & (ttl_en > 1))
+        pad = F.pad(blocked.float().view(B, h, w), (1, 1, 1, 1), value=1.0)
+        free_map = (4.0 - pad[:, 1:-1, :-2] - pad[:, 1:-1, 2:] - pad[:, :-2, 1:-1] - pad[:, 2:, 1:-1]).reshape(B, n)
+        xs = (torch.arange(n, device=c.device) % w).float()
+        ys = (torch.arange(n, device=c.device) // w).float()
+        hm, he = planes[0].float(), planes[1].float()
+        dist = ((hm * xs).sum(1) - (he * xs).sum(1)).abs() + ((hm * ys).sum(1) - (he * ys).sum(1)).abs()
+        extra = torch.stack([dist / (w + h - 2), (hm * free_map).sum(1) / 3.0, (he * free_map).sum(1) / 3.0,
+                             ((snake == 0) & (terr == 0)).sum(1).float() / n], 1)
+        sc = torch.cat([sc, extra], 1)
     return x, sc
 
 
 class Net(nn.Module):
-    def __init__(self, nin, h1, h2):
+    def __init__(self, nin, h1, h2, n_scalars=N_SCALARS):
         super().__init__()
         self.l1 = nn.Linear(nin, h1)
-        self.ls = nn.Linear(N_SCALARS, h1, bias=False)
+        self.ls = nn.Linear(n_scalars, h1, bias=False)
         self.l2 = nn.Linear(h1, h2)
         self.l3 = nn.Linear(h2, 1)
         nn.init.constant_(self.l1.bias, 0.5)
@@ -169,6 +185,7 @@ def main():
     ap.add_argument("--hidden", type=int, default=128)
     ap.add_argument("--hidden2", type=int, default=32)
     ap.add_argument("--groups", type=int, default=15, help="input groups (sum of: 1 heads, 2 bodies, 4 food, 8 territory)")
+    ap.add_argument("--features", type=int, default=1, choices=[1, 2], help="dense numbers: 1 = the original 12, 2 = 16 (+ head distance, safe moves, unreachable cells)")
     ap.add_argument("--epochs", type=int, default=6)
     ap.add_argument("--batch", type=int, default=16384)
     ap.add_argument("--lr", type=float, default=2e-3)
@@ -194,12 +211,13 @@ def main():
     allf = view(a, np.arange(len(a)), dev)
     planes_on = enabled_planes(a_.groups)
     nin = len(planes_on) * n
+    n_scalars = N_SCALARS_2 if a_.features == 2 else N_SCALARS
     can_transpose = w == h
 
     def batch(idx, p, flip):
         idx_t = torch.as_tensor(idx, device=dev)
         f = {k: v[idx_t] for k, v in allf.items()}
-        x, sc = build(cells[idx_t], p, f, flip, w, h, a_.groups, planes_on)
+        x, sc = build(cells[idx_t], p, f, flip, w, h, a_.groups, planes_on, n_scalars)
         p0 = p == 0
         sign = torch.where(p0, 1.0, -1.0)
         z = (f["res"].float() * sign + 1.0) / 2.0
@@ -212,11 +230,12 @@ def main():
     probe = tr_idx[np.random.permutation(len(tr_idx))[:200_000]]
     pr = np.concatenate([probe, probe])
     pp = torch.as_tensor(np.concatenate([np.zeros(len(probe)), np.ones(len(probe))]), device=dev).long()
-    _, _, z, ev, sd, te, _ = batch(pr, pp, 0)
+    parts = [batch(pr[s: s + 20000], pp[s: s + 20000], 0)[2:6] for s in range(0, len(pr), 20000)]    # in chunks: the inputs of 400k positions would not fit in memory
+    z, ev, sd, te = (torch.cat([part[i] for part in parts]) for i in range(4))
     a_eval, a_search, a_teach = fit_scale(ev, z), fit_scale(sd, z), fit_scale(te, z)
     print(f"logit per eval unit: hand eval {a_eval:.3g} (1 logit = {1 / a_eval / 3265:.1f} territory cells), search score {a_search:.3g}, teacher {a_teach:.3g}")
 
-    net = Net(nin, a_.hidden, a_.hidden2).to(dev)
+    net = Net(nin, a_.hidden, a_.hidden2, n_scalars).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=a_.lr)
     steps_per_epoch = max(1, (2 * len(tr_idx)) // a_.batch)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a_.lr, total_steps=a_.epochs * steps_per_epoch, pct_start=0.1)
@@ -286,7 +305,7 @@ def export(net, args, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch):
     sd = {k: v.detach().cpu().double().numpy().astype("<f4") for k, v in net.state_dict().items()}
     path = f"{args.out}/nn_{w}x{h}.bin"
     with open(path, "wb") as f:
-        f.write(struct.pack("<4sHHHHHHf", MAGIC, w, h, args.hidden, args.hidden2, args.groups, N_SCALARS, 1.0 / a_eval))
+        f.write(struct.pack("<4sHHHHHHf", MAGIC, w, h, args.hidden, args.hidden2, args.groups, N_SCALARS_2 if args.features == 2 else N_SCALARS, 1.0 / a_eval))
         f.write(sd["l1.bias"].tobytes())
         f.write(np.ascontiguousarray(sd["ls.weight"].T).tobytes())     # [scalar][h1]
         f.write(np.ascontiguousarray(sd["l1.weight"].T).tobytes())     # [feature][h1]
@@ -317,7 +336,7 @@ def export(net, args, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch):
             for i, rec in enumerate(pick):
                 f.write(struct.pack("<Bf", pv, float(out[pv][i])))
                 f.write(a[rec: rec + 1].tobytes())
-    json.dump({"board": f"{w}x{h}", "hidden": args.hidden, "hidden2": args.hidden2, "groups": args.groups, "eval_per_logit": 1.0 / a_eval,
+    json.dump({"board": f"{w}x{h}", "hidden": args.hidden, "hidden2": args.hidden2, "groups": args.groups, "features": args.features, "eval_per_logit": 1.0 / a_eval,
                "test_positions": int(len(pick))}, open(f"{args.out}/nn_{w}x{h}.json", "w"))
 
 
