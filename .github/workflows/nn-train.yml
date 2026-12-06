@@ -33,6 +33,9 @@ on:
       max_pos:
         description: "Use at most this many positions per board (0 = all)"
         default: "0"
+      extra_args:
+        description: "More train.py options, as typed on a command line (e.g. --decided-logit 4 --bucket-w 3,1.5,1,1; see its --help)"
+        default: ""
 
 permissions:
   actions: read
@@ -61,7 +64,7 @@ jobs:
         working-directory: bench-depth
         run: >
           python3 nn/train.py --data ../nn_data --board "${{ matrix.board }}" --out weights --hidden "${{ inputs.hidden }}" --groups "${{ inputs.groups }}"
-          --features "${{ inputs.features }}" --epochs "${{ inputs.epochs }}" --lam "${{ inputs.lam }}" --max-pos "${{ inputs.max_pos }}" | tee -a "$GITHUB_STEP_SUMMARY"
+          --features "${{ inputs.features }}" --epochs "${{ inputs.epochs }}" --lam "${{ inputs.lam }}" --max-pos "${{ inputs.max_pos }}" ${{ inputs.extra_args }} | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Check that the engine computes what train.py computed
         working-directory: bench-depth
         run: |

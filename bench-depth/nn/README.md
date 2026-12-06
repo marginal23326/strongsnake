@@ -7,3 +7,7 @@
 3. Commit the files to `bench-depth/nn/weights/`, then bench the variants `nn` and `nn_<P>` (P percent of the correction) with `bench-depth`.
 
 `nn.rs` is the engine side (copied into the engine by `nn_variants.py`); its features must stay in step with `build` in `train.py`.
+
+Training options that change which positions count (all off by default; the `nn-train` workflow passes them through `extra_args`):
+`--decided-logit L --decided-keep K` (positions the teacher already calls decided, i.e. at least L logits from even, are used only K of the time),
+`--bucket-w a,b,c,d` (loss weights by turns left: <=20, 21-60, 61-150, >150), `--skip-early T` (no training on turns before T).

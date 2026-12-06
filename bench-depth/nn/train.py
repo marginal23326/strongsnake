@@ -191,6 +191,13 @@ def main():
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--lam", type=float, default=0.5, help="weight of the game result against the teacher score in the target")
     ap.add_argument("--max-pos", type=int, default=0, help="use at most this many positions (0 = all)")
+    ap.add_argument("--skip-early", type=int, default=0, help="train only on positions from this turn on (0 = all); validation still uses all")
+    ap.add_argument("--decided-logit", type=float, default=0.0,
+                    help="positions whose teacher score is at least this many logits from even (4 = a 98%% win) count as decided and only a fraction "
+                         "--decided-keep of them is used per epoch (0 = off)")
+    ap.add_argument("--decided-keep", type=float, default=0.3, help="fraction of decided positions kept per epoch")
+    ap.add_argument("--bucket-w", default="1,1,1,1",
+                    help="loss weight of positions with <=20, 21-60, 61-150, >150 turns left (the buckets of the validation table); 1,1,1,1 = all alike")
     ap.add_argument("--val-every", type=int, default=25, help="every this many games, one goes to validation")
     ap.add_argument("--seed", type=int, default=1)
     a_ = ap.parse_args()
@@ -207,6 +214,13 @@ def main():
     print(f"{len(a)} positions from {len(paths)} files, {len(np.unique(game))} games, loaded in {time.time() - t0:.0f} s; device {dev}")
     is_val = (game % a_.val_every) == 0
     tr_idx, va_idx = np.flatnonzero(~is_val), np.flatnonzero(is_val)
+    if a_.skip_early > 0:
+        tr_idx = tr_idx[a["turn"][tr_idx] >= a_.skip_early]
+        print(f"--skip-early {a_.skip_early}: {len(tr_idx)} training positions left")
+    bucket_w = [float(v) for v in a_.bucket_w.split(",")]
+    assert len(bucket_w) == 4, "--bucket-w wants four numbers"
+    bucket_w_t = torch.tensor(bucket_w, device=dev)
+    weighted = any(v != 1.0 for v in bucket_w)
     cells = torch.as_tensor(a["cells"].view(np.int16), device=dev)
     allf = view(a, np.arange(len(a)), dev)
     planes_on = enabled_planes(a_.groups)
@@ -235,9 +249,23 @@ def main():
     a_eval, a_search, a_teach = fit_scale(ev, z), fit_scale(sd, z), fit_scale(te, z)
     print(f"logit per eval unit: hand eval {a_eval:.3g} (1 logit = {1 / a_eval / 3265:.1f} territory cells), search score {a_search:.3g}, teacher {a_teach:.3g}")
 
+    # Decided positions (the teacher is already sure who wins) teach little: use only a fixed number of them per epoch, drawn anew each epoch.
+    dec_idx, und_idx = tr_idx[:0], tr_idx
+    if a_.decided_logit > 0:
+        strength = np.maximum(np.abs(a["t0"][tr_idx].astype(np.float64)), np.abs(a["t1"][tr_idx].astype(np.float64))) * a_teach
+        decided = strength >= a_.decided_logit
+        dec_idx, und_idx = tr_idx[decided], tr_idx[~decided]
+    n_keep_dec = int(round(a_.decided_keep * len(dec_idx)))
+    epoch_n = len(und_idx) + n_keep_dec
+    if a_.decided_logit > 0:
+        print(f"--decided-logit {a_.decided_logit}: {len(dec_idx)} of {len(tr_idx)} training positions are decided; {n_keep_dec} of them per epoch, "
+              f"{epoch_n} positions per epoch")
+    if weighted:
+        print(f"--bucket-w {bucket_w}: loss weights for <=20 / 21-60 / 61-150 / >150 turns left")
+
     net = Net(nin, a_.hidden, a_.hidden2, n_scalars).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=a_.lr)
-    steps_per_epoch = max(1, (2 * len(tr_idx)) // a_.batch)
+    steps_per_epoch = max(1, (2 * epoch_n) // a_.batch)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a_.lr, total_steps=a_.epochs * steps_per_epoch, pct_start=0.1)
     bce = nn.functional.binary_cross_entropy_with_logits
 
@@ -274,16 +302,21 @@ def main():
     report(validate(net), "validation before training (the net adds 0, so `net` = hand eval)")
     best, best_state = 1e9, None
     for epoch in range(a_.epochs):
-        perm = np.random.permutation(2 * len(tr_idx))
+        ep_idx = np.concatenate([und_idx, np.random.choice(dec_idx, n_keep_dec, replace=False)]) if n_keep_dec else und_idx
+        perm = np.random.permutation(2 * len(ep_idx))
         t0, tot = time.time(), 0.0
         for s in range(steps_per_epoch):
             sel = perm[s * a_.batch: (s + 1) * a_.batch]
-            idx, p = tr_idx[sel // 2], torch.as_tensor(sel % 2, device=dev).long()
+            idx, p = ep_idx[sel // 2], torch.as_tensor(sel % 2, device=dev).long()
             flip = int(np.random.randint(8 if can_transpose else 4))
-            x, sc, z, ev, sd, te, _ = batch(idx, p, flip)
+            x, sc, z, ev, sd, te, left = batch(idx, p, flip)
             target = a_.lam * z + (1 - a_.lam) * torch.sigmoid(a_teach * te.clamp(-1e6, 1e6))
             logit = a_eval * ev.clamp(-1e6, 1e6) + net(x, sc)
-            loss = bce(logit, target)
+            if weighted:
+                wt = bucket_w_t[(left > 20).long() + (left > 60).long() + (left > 150).long()]
+                loss = (bce(logit, target, reduction="none") * wt).sum() / wt.sum()
+            else:
+                loss = bce(logit, target)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
