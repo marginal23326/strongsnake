@@ -34,7 +34,7 @@ on:
         description: "Use at most this many positions per board (0 = all)"
         default: "0"
       extra_args:
-        description: "More train.py options, as typed on a command line (e.g. --decided-logit 4 --bucket-w 3,1.5,1,1; see its --help)"
+        description: "More train.py options, as typed on a command line (see its --help)"
         default: ""
 
 permissions:
