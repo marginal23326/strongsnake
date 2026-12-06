@@ -22,7 +22,7 @@ training and validation (so the validation numbers are not flattered by neighbou
 Prints the validation log-loss of the net against the game result next to three baselines that need no net: the hand eval, the score
 of the search at the depth that played, and the teacher's score; then writes `<out>/nn_<w>x<h>.bin` (read by nn.rs) and
 `<out>/nn_<w>x<h>.test` (positions with the outputs, which the Rust test compares against)."""
-import argparse, glob, gzip, json, math, os, struct, sys, time
+import argparse, copy, glob, gzip, json, math, os, struct, sys, time
 
 import numpy as np
 import torch
@@ -330,11 +330,21 @@ def main():
     net.load_state_dict(best_state)
     report(validate(net), "validation, best epoch")
 
+    # What the engine will do to the first layer (nn.rs `quantize`): round it to 16 bits with a scale that keeps the 2 * cells largest weights of
+    # a unit from overflowing. Large weights mean a coarse scale and so a noisier net.
+    with torch.no_grad():
+        w1 = net.l1.weight.abs().cpu().double()
+        bound = w1.topk(min(2 * n, w1.shape[1]), dim=1).values.sum(1).max().clamp(min=1e-6)
+        scale = min(32000.0 / float(bound), 4096.0)
+        g = (net.l2.weight.abs() * net.l3.weight.abs().t()).sum(0).cpu().double()
+        noise = float(((g * math.sqrt(1 / 12) * math.sqrt(n) / scale) ** 2).sum().sqrt())
+    print(f"engine rounding of the first layer: largest weight {float(w1.max()):.2f}, scale {scale:.0f}, output noise about {noise:.4f} logits (1 sigma)")
+
     os.makedirs(a_.out, exist_ok=True)
-    export(net, a_, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch)
+    export(net, a_, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch, scale)
 
 
-def export(net, args, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch):
+def export(net, args, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch, w1_scale):
     sd = {k: v.detach().cpu().double().numpy().astype("<f4") for k, v in net.state_dict().items()}
     path = f"{args.out}/nn_{w}x{h}.bin"
     with open(path, "wb") as f:
@@ -356,13 +366,16 @@ def export(net, args, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch):
     ok &= ((c & 0xFFF) == 1).sum(1) == a["nfood"][va_idx]
     ok &= (a["len0"][va_idx] > 1) & (a["len1"][va_idx] > 1)
     pick = va_idx[np.flatnonzero(ok)[:64]]
-    net.eval()
+    # The engine rounds the first layer to 16 bits (nn.rs `quantize`), so the expected outputs are those of the rounded net: the test then differs
+    # only by float rounding, and a net with large weights (coarse rounding) cannot trip it.
+    qnet = copy.deepcopy(net).eval()
     with torch.no_grad():
+        qnet.l1.weight.copy_((qnet.l1.weight * w1_scale).round() / w1_scale)
         out = []
         for pv in (0, 1):
             p = torch.full((len(pick),), pv, device=dev, dtype=torch.long)
             x, sc, *_ = batch(pick, p, 0)
-            out.append(net(x, sc).cpu().numpy())
+            out.append(qnet(x, sc).cpu().numpy())
     dt = rec_dtype(n)
     with open(f"{args.out}/nn_{w}x{h}.test", "wb") as f:
         for pv in (0, 1):

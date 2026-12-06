@@ -74,6 +74,7 @@ jobs:
           CAND=nn BASE=none bash prepare.sh
           cd cand && cargo test --release -p snake-ai-cand nn
       - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}   # also when the check above fails, so the net can be looked at
         with:
           name: weights-${{ inputs.tag && format('{0}-', inputs.tag) || '' }}${{ matrix.board }}
           path: bench-depth/weights
