@@ -14,11 +14,13 @@
 //! File layout (little endian): magic `SNN1`, u16 w, h, hidden1, hidden2, groups, scalars (12 or 16), f32 eval_per_logit; then f32 arrays
 //! b1[h1], scalar_w[scalars][h1], w1[feature][h1], b2[h2], w2[h1][h2], w3[h2], b3.
 //!
-//! `SNN2` is the same header followed by u16 buckets (nb), u16 linear (0 or 1) and nb - 1 u16 edges, and then
+//! `SNN2` is the same header followed by u16 buckets (nb), u16 flags (bit 0: linear path; the rest: contact distance, 0 = none) and the u16 edges
+//! (nb - 1 of them, or nb / 2 - 1 with a contact distance), and then
 //! b1[h1], scalar_w[scalars][h1], w1[feature][h1 + lw], (linear only: lin_s[scalars][nb]), b2[nb][h2], w2[nb][h1][h2], w3[nb][h2], b3[nb]
 //! with lw = nb when linear (the extra columns of w1 are the linear path: one per bucket, rounded with the same scale) and 0 otherwise.
-//! The bucket of a position is the number of edges that the total length of the two snakes is at or above; only that bucket's upper layers (and
-//! linear column) are used. `SNN1` is nb = 1 without the linear path.
+//! The bucket of a position is the number of edges that the total length of the two snakes is at or above; with a contact distance it is twice
+//! that, plus one when the heads are at most that many steps apart. Only that bucket's upper layers (and linear column) are used. `SNN1` is
+//! nb = 1 without the linear path.
 use std::{cell::Cell, sync::OnceLock};
 
 use crate::{bitboard::BitBoard, grid::Grid, model::AgentState, voronoi::VoronoiResult};
@@ -56,6 +58,8 @@ struct Net {
     /// Phase buckets (see the file layout), the total length at which each starts, and how many extra columns the first layer has for the linear path.
     nb: usize,
     edges: Vec<i32>,
+    /// Heads at most this far apart (Manhattan) pick the odd bucket of their phase; 0 = no such split.
+    contact: i32,
     lw: usize,
     /// The linear path's weights for the dense numbers, [scalar][bucket] (empty without the linear path).
     lin_s: Vec<f32>,
@@ -91,12 +95,14 @@ fn parse(bytes: &[u8]) -> Net {
         }
     }
     let inputs = next * w * h;
-    let (mut nb, mut linear, mut edges, mut at) = (1, false, vec![], 20);
+    let (mut nb, mut linear, mut contact, mut edges, mut at) = (1, false, 0, vec![], 20);
     if new {
         nb = u16_at(20);
-        linear = u16_at(22) != 0;
-        edges = (0..nb - 1).map(|i| u16_at(24 + 2 * i) as i32).collect();
-        at = 24 + 2 * (nb - 1);
+        linear = u16_at(22) & 1 != 0;
+        contact = (u16_at(22) >> 1) as i32;
+        let n_edges = if contact > 0 { nb / 2 - 1 } else { nb - 1 };
+        edges = (0..n_edges).map(|i| u16_at(24 + 2 * i) as i32).collect();
+        at = 24 + 2 * n_edges;
     }
     assert!(nb >= 1 && nb <= MAX_NB, "net file does not fit this engine");
     let lw = if linear { nb } else { 0 };
@@ -115,7 +121,7 @@ fn parse(bytes: &[u8]) -> Net {
     let w3 = take(nb * h2);
     let b3 = take(nb);
     assert_eq!(at, bytes.len(), "net file has the wrong size");
-    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, nb, edges, lw, lin_s, rank, eval_per_logit, b1, scalar_w, w1, w1_scale, w2, b2, w3, b3 }
+    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, nb, edges, contact, lw, lin_s, rank, eval_per_logit, b1, scalar_w, w1, w1_scale, w2, b2, w3, b3 }
 }
 
 /// The weights as i16 and the scale: no sum of `max_active` weights of one column (`stride` columns per feature) can leave the i16 range.
@@ -284,7 +290,11 @@ impl Net {
         }
         // The phase bucket picks the upper layers (and the linear column).
         let total = me.body.len() as i32 + enemy.body.len() as i32;
-        let bk = self.edges.iter().filter(|&&e| total >= e).count();
+        let mut bk = self.edges.iter().filter(|&&e| total >= e).count();
+        if self.contact > 0 {
+            let (a, b) = (me.body.head(), enemy.body.head());
+            bk = bk * 2 + (((a.x - b.x).abs() + (a.y - b.y).abs()) <= self.contact) as usize;
+        }
         let h2 = self.h2;
         let mut hidden = [0f32; MAX_H2];
         let hidden = &mut hidden[..h2];

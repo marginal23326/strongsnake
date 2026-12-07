@@ -12,3 +12,7 @@ Net shape options (off by default; pass them through the `extra_args` box of the
 two upper layers (the phase is the total length of the two snakes, cut at quantiles of the training data; the engine picks one set per position, so
 the cost is the same), and `--linear` adds a direct linear path from the cells and the dense numbers to the output, per bucket. Either one writes the
 `SNN2` file layout (`nn.rs` describes it and still reads `SNN1`, so older nets keep working).
+
+`--contact D` (D even: the distance between the two heads is always even) doubles the buckets: every phase bucket is split by whether the heads are at most D
+steps apart, so close fights and far-apart positions get their own upper layers. (The search's own contact distance is 2.) The self-test now draws its
+64 positions from all over the validation games instead of from the first ones.

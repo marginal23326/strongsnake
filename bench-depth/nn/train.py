@@ -76,7 +76,7 @@ def load(paths, w, h, max_pos):
     return a, game
 
 
-def build(cells, p, f, flip, w, h, groups, planes_on, n_scalars=N_SCALARS):
+def build(cells, p, f, flip, w, h, groups, planes_on, n_scalars=N_SCALARS, with_dist=False):
     """Input planes and scalars for a batch. `cells` is (B, N) int; `p` (B,) is 0 when snake 0 is "me", 1 otherwise; `f` holds the header columns."""
     B = cells.shape[0]
     n = w * h
@@ -121,6 +121,11 @@ def build(cells, p, f, flip, w, h, groups, planes_on, n_scalars=N_SCALARS):
         my_t / n, en_t / n, (my_t - en_t) / n, never(ft_my), never(ft_en),
         (ev / UNIT_SCALE).clamp(-6, 6) / 6.0, f["nfood"].float() / 10.0,
     ], 1)
+    if n_scalars > N_SCALARS or with_dist:
+        xs = (torch.arange(n, device=c.device) % w).float()
+        ys = (torch.arange(n, device=c.device) // w).float()
+        hm, he = planes[0].float(), planes[1].float()
+        dist = ((hm * xs).sum(1) - (he * xs).sum(1)).abs() + ((hm * ys).sum(1) - (he * ys).sum(1)).abs()
     if n_scalars > N_SCALARS:
         # Feature set 2: distance between the heads, safe moves of each head (a neighbour that is on the board and holds no segment that
         # stays), and the cells that hold no snake and belong to neither territory (pockets nobody can reach). nn.rs computes the same numbers.
@@ -128,13 +133,11 @@ def build(cells, p, f, flip, w, h, groups, planes_on, n_scalars=N_SCALARS):
         blocked = (mine & (ttl_my > 1)) | (theirs & (ttl_en > 1))
         pad = F.pad(blocked.float().view(B, h, w), (1, 1, 1, 1), value=1.0)
         free_map = (4.0 - pad[:, 1:-1, :-2] - pad[:, 1:-1, 2:] - pad[:, :-2, 1:-1] - pad[:, 2:, 1:-1]).reshape(B, n)
-        xs = (torch.arange(n, device=c.device) % w).float()
-        ys = (torch.arange(n, device=c.device) // w).float()
-        hm, he = planes[0].float(), planes[1].float()
-        dist = ((hm * xs).sum(1) - (he * xs).sum(1)).abs() + ((hm * ys).sum(1) - (he * ys).sum(1)).abs()
         extra = torch.stack([dist / (w + h - 2), (hm * free_map).sum(1) / 3.0, (he * free_map).sum(1) / 3.0,
                              ((snake == 0) & (terr == 0)).sum(1).float() / n], 1)
         sc = torch.cat([sc, extra], 1)
+    if with_dist:
+        sc = torch.cat([sc, dist[:, None]], 1)       # only the bucket choice reads this last column (Net slices it off)
     return x, sc
 
 
@@ -144,9 +147,10 @@ class Net(nn.Module):
     layer stacks do by piece count. With `linear` the output also gets a plain sum of per-cell weights and per-number weights (one set per bucket),
     which lets the net say simple additive things without squeezing them through the h1 units (Stockfish's PSQT skip)."""
 
-    def __init__(self, nin, h1, h2, n_scalars=N_SCALARS, edges=(), linear=False):
+    def __init__(self, nin, h1, h2, n_scalars=N_SCALARS, edges=(), linear=False, contact=0):
         super().__init__()
-        self.nb, self.h2, self.linear = len(edges) + 1, h2, linear
+        self.ns, self.contact = n_scalars, contact
+        self.nb, self.h2, self.linear = (len(edges) + 1) * (2 if contact else 1), h2, linear
         self.register_buffer("edges", torch.tensor(list(edges), dtype=torch.float32))
         self.l1 = nn.Linear(nin, h1)
         self.ls = nn.Linear(n_scalars, h1, bias=False)
@@ -162,16 +166,22 @@ class Net(nn.Module):
             nn.init.zeros_(self.lins.weight)
 
     def bucket(self, sc):
-        """Phase bucket of each position: the number of edges the total length is at or above (sc[:, 0] and sc[:, 1] are the lengths over 50)."""
+        """Bucket of each position: the number of edges the total length is at or above (sc[:, 0] and sc[:, 1] are the lengths over 50); with
+        `contact`, twice that, plus one when the heads are at most that many steps apart (the last column of sc)."""
         total = ((sc[:, 0] + sc[:, 1]) * 50.0).round()
-        return (total[:, None] >= self.edges[None, :]).sum(1)
+        bk = (total[:, None] >= self.edges[None, :]).sum(1)
+        if self.contact:
+            bk = bk * 2 + (sc[:, self.ns].round() <= self.contact).long()
+        return bk
 
     def forward(self, x, sc):
+        bk_all = self.bucket(sc) if (self.nb > 1 or self.linear) else None
+        sc = sc[:, :self.ns]
         a1 = (self.l1(x) + self.ls(sc)).clamp(0, 1)
         a2 = self.l2(a1).clamp(0, 1)
         if self.nb == 1 and not self.linear:
             return self.l3(a2).squeeze(-1)
-        bk = self.bucket(sc)[:, None]
+        bk = bk_all[:, None]
         out = ((a2.view(-1, self.nb, self.h2) * self.l3.weight).sum(2) + self.l3.bias).gather(1, bk).squeeze(1)
         if self.linear:
             out = out + (self.lin(x) + self.lins(sc)).gather(1, bk).squeeze(1)
@@ -216,6 +226,7 @@ def main():
     ap.add_argument("--groups", type=int, default=15, help="input groups (sum of: 1 heads, 2 bodies, 4 food, 8 territory)")
     ap.add_argument("--features", type=int, default=1, choices=[1, 2], help="dense numbers: 1 = the original 12, 2 = 16 (+ head distance, safe moves, unreachable cells)")
     ap.add_argument("--buckets", type=int, default=4, help="phase buckets, each with its own two upper layers; the edges are quantiles of the total length of the two snakes (1 = one set; 4 won against 2, 8 and 16)")
+    ap.add_argument("--contact", type=int, default=0, help="also split every bucket by whether the heads are at most this many steps apart (0 = no split; doubles the buckets)")
     ap.add_argument("--linear", action="store_true", help="add a direct linear path from the cells and the dense numbers to the output")
     ap.add_argument("--epochs", type=int, default=6)
     ap.add_argument("--batch", type=int, default=16384)
@@ -248,7 +259,7 @@ def main():
     def batch(idx, p, flip):
         idx_t = torch.as_tensor(idx, device=dev)
         f = {k: v[idx_t] for k, v in allf.items()}
-        x, sc = build(cells[idx_t], p, f, flip, w, h, a_.groups, planes_on, n_scalars)
+        x, sc = build(cells[idx_t], p, f, flip, w, h, a_.groups, planes_on, n_scalars, a_.contact > 0)
         p0 = p == 0
         sign = torch.where(p0, 1.0, -1.0)
         z = (f["res"].float() * sign + 1.0) / 2.0
@@ -272,7 +283,10 @@ def main():
         edges = sorted(set(int(v) for v in np.quantile(total, [k / a_.buckets for k in range(1, a_.buckets)]).round()))
         edges = [e for e in edges if e > total.min()]
         print(f"--buckets {a_.buckets}: total snake length cut at {edges}")
-    net = Net(nin, a_.hidden, a_.hidden2, n_scalars, edges, a_.linear).to(dev)
+    assert (a_.buckets if a_.buckets > 1 else 1) * (2 if a_.contact else 1) <= 16, "the engine has room for 16 buckets"
+    if a_.contact:
+        print(f"--contact {a_.contact}: every bucket is split by heads at most {a_.contact} steps apart or not; {(len(edges) + 1) * 2} buckets")
+    net = Net(nin, a_.hidden, a_.hidden2, n_scalars, edges, a_.linear, a_.contact).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=a_.lr)
     steps_per_epoch = max(1, (2 * len(tr_idx)) // a_.batch)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a_.lr, total_steps=a_.epochs * steps_per_epoch, pct_start=0.1)
@@ -358,8 +372,8 @@ def export(net, args, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch, w1_
         new = nb > 1 or net.linear
         f.write(struct.pack("<4sHHHHHHf", MAGIC2 if new else MAGIC, w, h, h1, h2, args.groups, N_SCALARS_2 if args.features == 2 else N_SCALARS, 1.0 / a_eval))
         if new:
-            f.write(struct.pack("<HH", nb, int(net.linear)))
-            f.write(struct.pack(f"<{nb - 1}H", *[int(e) for e in net.edges.tolist()]))
+            f.write(struct.pack("<HH", nb, int(net.linear) + 2 * net.contact))          # flags: bit 0 the linear path, the rest the contact distance
+            f.write(struct.pack(f"<{net.edges.numel()}H", *[int(e) for e in net.edges.tolist()]))
         f.write(sd["l1.bias"].tobytes())
         f.write(np.ascontiguousarray(sd["ls.weight"].T).tobytes())     # [scalar][h1]
         first = torch.cat([net.l1.weight, net.lin.weight]) if net.linear else net.l1.weight
@@ -379,7 +393,8 @@ def export(net, args, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch, w1_
     ok &= ((c >> 8 & 3) == 2).sum(1) == a["len1"][va_idx]
     ok &= ((c & 0xFFF) == 1).sum(1) == a["nfood"][va_idx]
     ok &= (a["len0"][va_idx] > 1) & (a["len1"][va_idx] > 1)
-    pick = va_idx[np.flatnonzero(ok)[:64]]
+    good = np.flatnonzero(ok)
+    pick = va_idx[good[np.linspace(0, len(good) - 1, min(64, len(good))).astype(int)]] if len(good) else va_idx[:0]     # spread over all the validation games
     # The engine rounds the first layer to 16 bits (nn.rs `quantize`), so the expected outputs are those of the rounded net: the test then differs
     # only by float rounding, and a net with large weights (coarse rounding) cannot trip it.
     qnet = copy.deepcopy(net).eval()
@@ -398,7 +413,7 @@ def export(net, args, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch, w1_
             for i, rec in enumerate(pick):
                 f.write(struct.pack("<Bf", pv, float(out[pv][i])))
                 f.write(a[rec: rec + 1].tobytes())
-    json.dump({"board": f"{w}x{h}", "buckets": nb, "linear": net.linear, "hidden": args.hidden, "hidden2": args.hidden2, "groups": args.groups, "features": args.features, "eval_per_logit": 1.0 / a_eval,
+    json.dump({"board": f"{w}x{h}", "buckets": nb, "contact": net.contact, "linear": net.linear, "hidden": args.hidden, "hidden2": args.hidden2, "groups": args.groups, "features": args.features, "eval_per_logit": 1.0 / a_eval,
                "test_positions": int(len(pick))}, open(f"{args.out}/nn_{w}x{h}.json", "w"))
 
 
