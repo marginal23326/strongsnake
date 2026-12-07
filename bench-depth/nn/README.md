@@ -16,3 +16,8 @@ the cost is the same), and `--linear` adds a direct linear path from the cells a
 `--contact D` (D even: the distance between the two heads is always even) doubles the buckets: every phase bucket is split by whether the heads are at most D
 steps apart, so close fights and far-apart positions get their own upper layers. (The search's own contact distance is 2.) The self-test now draws its
 64 positions from all over the validation games instead of from the first ones.
+
+`--sealed` doubles the buckets again: every bucket is also split by whether the two snakes are already in separate rooms (no cell that a head can
+step into next turn is reachable from the other head; a segment that frees its cell this turn does not close it). The engine finds this out with a
+flood fill over the free cells that stops as soon as the rooms meet, which is the usual case, so the cost is small but not zero. The flag is bit 15 of the
+`SNN2` flags, so older files still load. `--buckets 4 --contact 2 --sealed` is 16 buckets, the most the engine has room for.

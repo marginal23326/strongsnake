@@ -76,6 +76,35 @@ def load(paths, w, h, max_pos):
     return a, game
 
 
+def sealed_of(cells, len0, len1, w, h):
+    """True where the two snakes are in separate rooms: no cell that a head can step into next turn is reachable from the other head through
+    such cells (a cell is closed when it holds a head or a body segment that stays; a segment that frees its cell this turn does not close it).
+    Both snakes see the same answer. `cells` is (B, N) int, `len0` and `len1` are (B,). nn.rs computes the same thing."""
+    B = cells.shape[0]
+    content = cells.int() & 0xFFF
+    snake, k = content >> 8, content & 0xFF
+    ln = torch.where(snake == 1, len0[:, None], len1[:, None]).int()
+    free = (~((snake > 0) & ((k == 0) | (ln - k > 1)))).view(B, h, w)
+
+    def grow(m):
+        d = m.clone()
+        d[:, 1:, :] |= m[:, :-1, :]
+        d[:, :-1, :] |= m[:, 1:, :]
+        d[:, :, 1:] |= m[:, :, :-1]
+        d[:, :, :-1] |= m[:, :, 1:]
+        return d
+
+    reach = grow(((snake == 1) & (k == 0)).view(B, h, w)) & free
+    goal = grow(((snake == 2) & (k == 0)).view(B, h, w)) & free
+    for _ in range(w * h):
+        nxt = grow(reach) & free
+        stop = (nxt == reach).flatten(1).all(1) | (nxt & goal).flatten(1).any(1)
+        reach = nxt
+        if bool(stop.all()):
+            break
+    return ~(reach & goal).flatten(1).any(1)
+
+
 def build(cells, p, f, flip, w, h, groups, planes_on, n_scalars=N_SCALARS, with_dist=False):
     """Input planes and scalars for a batch. `cells` is (B, N) int; `p` (B,) is 0 when snake 0 is "me", 1 otherwise; `f` holds the header columns."""
     B = cells.shape[0]
@@ -147,10 +176,10 @@ class Net(nn.Module):
     layer stacks do by piece count. With `linear` the output also gets a plain sum of per-cell weights and per-number weights (one set per bucket),
     which lets the net say simple additive things without squeezing them through the h1 units (Stockfish's PSQT skip)."""
 
-    def __init__(self, nin, h1, h2, n_scalars=N_SCALARS, edges=(), linear=False, contact=0):
+    def __init__(self, nin, h1, h2, n_scalars=N_SCALARS, edges=(), linear=False, contact=0, sealed=False):
         super().__init__()
-        self.ns, self.contact = n_scalars, contact
-        self.nb, self.h2, self.linear = (len(edges) + 1) * (2 if contact else 1), h2, linear
+        self.ns, self.contact, self.sealed = n_scalars, contact, sealed
+        self.nb, self.h2, self.linear = (len(edges) + 1) * (2 if contact else 1) * (2 if sealed else 1), h2, linear
         self.register_buffer("edges", torch.tensor(list(edges), dtype=torch.float32))
         self.l1 = nn.Linear(nin, h1)
         self.ls = nn.Linear(n_scalars, h1, bias=False)
@@ -167,11 +196,14 @@ class Net(nn.Module):
 
     def bucket(self, sc):
         """Bucket of each position: the number of edges the total length is at or above (sc[:, 0] and sc[:, 1] are the lengths over 50); with
-        `contact`, twice that, plus one when the heads are at most that many steps apart (the last column of sc)."""
+        `contact`, twice that, plus one when the heads are at most that many steps apart (the column of sc after the numbers); with `sealed`,
+        twice that again, plus one when the two snakes are in separate rooms (the last column of sc)."""
         total = ((sc[:, 0] + sc[:, 1]) * 50.0).round()
         bk = (total[:, None] >= self.edges[None, :]).sum(1)
         if self.contact:
             bk = bk * 2 + (sc[:, self.ns].round() <= self.contact).long()
+        if self.sealed:
+            bk = bk * 2 + (sc[:, -1] > 0.5).long()
         return bk
 
     def forward(self, x, sc):
@@ -235,6 +267,7 @@ def main():
     ap.add_argument("--max-pos", type=int, default=0, help="use at most this many positions (0 = all)")
     ap.add_argument("--val-every", type=int, default=25, help="every this many games, one goes to validation")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--sealed", action="store_true", help="also split every bucket by whether the two snakes are already in separate rooms (doubles the buckets)")
     a_ = ap.parse_args()
     torch.manual_seed(a_.seed)
     np.random.seed(a_.seed)
@@ -255,11 +288,18 @@ def main():
     nin = len(planes_on) * n
     n_scalars = N_SCALARS_2 if a_.features == 2 else N_SCALARS
     can_transpose = w == h
+    sealed_all = None
+    if a_.sealed:
+        t0 = time.time()
+        sealed_all = torch.cat([sealed_of(cells[s: s + 50000], allf["len0"][s: s + 50000], allf["len1"][s: s + 50000], w, h) for s in range(0, len(a), 50000)])
+        print(f"--sealed: the snakes are in separate rooms in {float(sealed_all.float().mean()) * 100:.1f}% of the positions ({time.time() - t0:.0f} s to find out)")
 
     def batch(idx, p, flip):
         idx_t = torch.as_tensor(idx, device=dev)
         f = {k: v[idx_t] for k, v in allf.items()}
         x, sc = build(cells[idx_t], p, f, flip, w, h, a_.groups, planes_on, n_scalars, a_.contact > 0)
+        if a_.sealed:
+            sc = torch.cat([sc, sealed_all[idx_t][:, None].float()], 1)       # only the bucket choice reads this last column
         p0 = p == 0
         sign = torch.where(p0, 1.0, -1.0)
         z = (f["res"].float() * sign + 1.0) / 2.0
@@ -283,10 +323,12 @@ def main():
         edges = sorted(set(int(v) for v in np.quantile(total, [k / a_.buckets for k in range(1, a_.buckets)]).round()))
         edges = [e for e in edges if e > total.min()]
         print(f"--buckets {a_.buckets}: total snake length cut at {edges}")
-    assert (a_.buckets if a_.buckets > 1 else 1) * (2 if a_.contact else 1) <= 16, "the engine has room for 16 buckets"
+    assert (a_.buckets if a_.buckets > 1 else 1) * (2 if a_.contact else 1) * (2 if a_.sealed else 1) <= 16, "the engine has room for 16 buckets"
     if a_.contact:
         print(f"--contact {a_.contact}: every bucket is split by heads at most {a_.contact} steps apart or not; {(len(edges) + 1) * 2} buckets")
-    net = Net(nin, a_.hidden, a_.hidden2, n_scalars, edges, a_.linear, a_.contact).to(dev)
+    if a_.sealed:
+        print(f"--sealed: every bucket is split by the snakes being in separate rooms or not; {(len(edges) + 1) * (2 if a_.contact else 1) * 2} buckets")
+    net = Net(nin, a_.hidden, a_.hidden2, n_scalars, edges, a_.linear, a_.contact, a_.sealed).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=a_.lr)
     steps_per_epoch = max(1, (2 * len(tr_idx)) // a_.batch)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a_.lr, total_steps=a_.epochs * steps_per_epoch, pct_start=0.1)
@@ -372,7 +414,7 @@ def export(net, args, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch, w1_
         new = nb > 1 or net.linear
         f.write(struct.pack("<4sHHHHHHf", MAGIC2 if new else MAGIC, w, h, h1, h2, args.groups, N_SCALARS_2 if args.features == 2 else N_SCALARS, 1.0 / a_eval))
         if new:
-            f.write(struct.pack("<HH", nb, int(net.linear) + 2 * net.contact))          # flags: bit 0 the linear path, the rest the contact distance
+            f.write(struct.pack("<HH", nb, int(net.linear) + 2 * net.contact + (0x8000 if net.sealed else 0)))          # flags: bit 0 the linear path, bit 15 the sealed split, the rest the contact distance
             f.write(struct.pack(f"<{net.edges.numel()}H", *[int(e) for e in net.edges.tolist()]))
         f.write(sd["l1.bias"].tobytes())
         f.write(np.ascontiguousarray(sd["ls.weight"].T).tobytes())     # [scalar][h1]
@@ -413,7 +455,7 @@ def export(net, args, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch, w1_
             for i, rec in enumerate(pick):
                 f.write(struct.pack("<Bf", pv, float(out[pv][i])))
                 f.write(a[rec: rec + 1].tobytes())
-    json.dump({"board": f"{w}x{h}", "buckets": nb, "contact": net.contact, "linear": net.linear, "hidden": args.hidden, "hidden2": args.hidden2, "groups": args.groups, "features": args.features, "eval_per_logit": 1.0 / a_eval,
+    json.dump({"board": f"{w}x{h}", "buckets": nb, "contact": net.contact, "sealed": net.sealed, "linear": net.linear, "hidden": args.hidden, "hidden2": args.hidden2, "groups": args.groups, "features": args.features, "eval_per_logit": 1.0 / a_eval,
                "test_positions": int(len(pick))}, open(f"{args.out}/nn_{w}x{h}.json", "w"))
 
 

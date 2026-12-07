@@ -14,13 +14,13 @@
 //! File layout (little endian): magic `SNN1`, u16 w, h, hidden1, hidden2, groups, scalars (12 or 16), f32 eval_per_logit; then f32 arrays
 //! b1[h1], scalar_w[scalars][h1], w1[feature][h1], b2[h2], w2[h1][h2], w3[h2], b3.
 //!
-//! `SNN2` is the same header followed by u16 buckets (nb), u16 flags (bit 0: linear path; the rest: contact distance, 0 = none) and the u16 edges
-//! (nb - 1 of them, or nb / 2 - 1 with a contact distance), and then
+//! `SNN2` is the same header followed by u16 buckets (nb), u16 flags (bit 0: linear path; bit 15: sealed split; the rest: contact distance,
+//! 0 = none) and the u16 edges (nb / m - 1 of them, m = 2 for a contact distance and 2 more for the sealed split), and then
 //! b1[h1], scalar_w[scalars][h1], w1[feature][h1 + lw], (linear only: lin_s[scalars][nb]), b2[nb][h2], w2[nb][h1][h2], w3[nb][h2], b3[nb]
 //! with lw = nb when linear (the extra columns of w1 are the linear path: one per bucket, rounded with the same scale) and 0 otherwise.
 //! The bucket of a position is the number of edges that the total length of the two snakes is at or above; with a contact distance it is twice
-//! that, plus one when the heads are at most that many steps apart. Only that bucket's upper layers (and linear column) are used. `SNN1` is
-//! nb = 1 without the linear path.
+//! that, plus one when the heads are at most that many steps apart; with the sealed split, twice that again, plus one when the two snakes are in
+//! separate rooms (see `sealed`). Only that bucket's upper layers (and linear column) are used. `SNN1` is nb = 1 without the linear path.
 use std::{cell::Cell, sync::OnceLock};
 
 use crate::{bitboard::BitBoard, grid::Grid, model::AgentState, voronoi::VoronoiResult};
@@ -60,6 +60,8 @@ struct Net {
     edges: Vec<i32>,
     /// Heads at most this far apart (Manhattan) pick the odd bucket of their phase; 0 = no such split.
     contact: i32,
+    /// Every bucket is split again by whether the two snakes are in separate rooms.
+    sealed: bool,
     lw: usize,
     /// The linear path's weights for the dense numbers, [scalar][bucket] (empty without the linear path).
     lin_s: Vec<f32>,
@@ -95,12 +97,14 @@ fn parse(bytes: &[u8]) -> Net {
         }
     }
     let inputs = next * w * h;
-    let (mut nb, mut linear, mut contact, mut edges, mut at) = (1, false, 0, vec![], 20);
+    let (mut nb, mut linear, mut contact, mut sealed, mut edges, mut at) = (1, false, 0, false, vec![], 20);
     if new {
         nb = u16_at(20);
-        linear = u16_at(22) & 1 != 0;
-        contact = (u16_at(22) >> 1) as i32;
-        let n_edges = if contact > 0 { nb / 2 - 1 } else { nb - 1 };
+        let flags = u16_at(22);
+        linear = flags & 1 != 0;
+        sealed = flags & 0x8000 != 0;
+        contact = ((flags & 0x7FFF) >> 1) as i32;
+        let n_edges = nb / ((if contact > 0 { 2 } else { 1 }) * (if sealed { 2 } else { 1 })) - 1;
         edges = (0..n_edges).map(|i| u16_at(24 + 2 * i) as i32).collect();
         at = 24 + 2 * n_edges;
     }
@@ -121,7 +125,7 @@ fn parse(bytes: &[u8]) -> Net {
     let w3 = take(nb * h2);
     let b3 = take(nb);
     assert_eq!(at, bytes.len(), "net file has the wrong size");
-    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, nb, edges, contact, lw, lin_s, rank, eval_per_logit, b1, scalar_w, w1, w1_scale, w2, b2, w3, b3 }
+    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, nb, edges, contact, sealed, lw, lin_s, rank, eval_per_logit, b1, scalar_w, w1, w1_scale, w2, b2, w3, b3 }
 }
 
 /// The weights as i16 and the scale: no sum of `max_active` weights of one column (`stride` columns per feature) can leave the i16 range.
@@ -295,6 +299,9 @@ impl Net {
             let (a, b) = (me.body.head(), enemy.body.head());
             bk = bk * 2 + (((a.x - b.x).abs() + (a.y - b.y).abs()) <= self.contact) as usize;
         }
+        if self.sealed {
+            bk = bk * 2 + self.sealed_now(grid, me, enemy, &blocked) as usize;
+        }
         let h2 = self.h2;
         let mut hidden = [0f32; MAX_H2];
         let hidden = &mut hidden[..h2];
@@ -319,6 +326,29 @@ impl Net {
             }
         }
         out
+    }
+}
+
+impl Net {
+    /// The two snakes are in separate rooms: no cell a head can step into next turn (not in `blocked`) is reachable from the other head through
+    /// such cells. The search stops as soon as the rooms are found to meet, which is the usual case.
+    #[inline(always)]
+    fn sealed_now<const W: usize, const N: usize>(&self, grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState, blocked: &BitBoard<W, N>) -> bool {
+        let ctx = &grid.ctx;
+        let free = ctx.valid_cells & !*blocked;
+        let at = |p: snake_domain::Point| BitBoard::<W, N>::with_bit((p.y * self.w + p.x) as usize);
+        let mut reach = ctx.expand_neighbors(at(me.body.head())) & free;
+        let goal = ctx.expand_neighbors(at(enemy.body.head())) & free;
+        loop {
+            if (reach & goal).any() {
+                return false;
+            }
+            let next = (reach | ctx.expand_neighbors(reach)) & free;
+            if next == reach {
+                return true;
+            }
+            reach = next;
+        }
     }
 }
 
