@@ -258,7 +258,7 @@ def main():
     ap.add_argument("--groups", type=int, default=15, help="input groups (sum of: 1 heads, 2 bodies, 4 food, 8 territory)")
     ap.add_argument("--features", type=int, default=1, choices=[1, 2], help="dense numbers: 1 = the original 12, 2 = 16 (+ head distance, safe moves, unreachable cells)")
     ap.add_argument("--buckets", type=int, default=4, help="phase buckets, each with its own two upper layers; the edges are quantiles of the total length of the two snakes (1 = one set; 4 won against 2, 8 and 16)")
-    ap.add_argument("--contact", type=int, default=0, help="also split every bucket by whether the heads are at most this many steps apart (0 = no split; doubles the buckets)")
+    ap.add_argument("--contact", type=int, default=2, help="also split every bucket by whether the heads are at most this many steps apart (0 = no split; doubles the buckets; 2 won against 4 and 6)")
     ap.add_argument("--linear", action="store_true", help="add a direct linear path from the cells and the dense numbers to the output")
     ap.add_argument("--epochs", type=int, default=6)
     ap.add_argument("--batch", type=int, default=16384)
