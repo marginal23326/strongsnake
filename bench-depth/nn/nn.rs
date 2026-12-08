@@ -21,7 +21,7 @@
 //! The bucket of a position is the number of edges that the total length of the two snakes is at or above; with a contact distance it is twice
 //! that, plus one when the heads are at most that many steps apart; with the sealed split, twice that again, plus one when the two snakes are in
 //! separate rooms (see `sealed`). Only that bucket's upper layers (and linear column) are used. `SNN1` is nb = 1 without the linear path.
-use std::{cell::Cell, sync::OnceLock};
+use std::{cell::Cell, mem::MaybeUninit, sync::OnceLock};
 
 use crate::{bitboard::BitBoard, grid::Grid, model::AgentState, voronoi::VoronoiResult};
 
@@ -43,6 +43,8 @@ const GROUP_PLANES: [(u16, &[usize]); 4] = [(1, &[0, 1]), (2, &[2, 3, 4, 5, 6, 7
 const MAX_H1: usize = 512;
 const MAX_H2: usize = 64;
 const MAX_NB: usize = 16;
+/// Room for the active features of one position (at most 3 per cell: a body or head, food, a territory cell; boards up to 400 cells).
+const MAX_FEATS: usize = 1280;
 
 /// (width, height, file) of every net the engine knows. Filled in by nn_variants.py.
 const WEIGHTS: &[(i32, i32, &[u8])] = &[
@@ -156,9 +158,87 @@ pub fn hand_only<R>(f: impl FnOnce() -> R) -> R {
 }
 
 #[inline(always)]
-fn add_row(acc: &mut [i16], row: &[i16]) {
-    for (a, r) in acc.iter_mut().zip(row) {
-        *a = a.wrapping_add(*r);
+fn add_feature(feats: &mut [MaybeUninit<u16>; MAX_FEATS], nf: &mut usize, f: usize) {
+    feats[*nf].write(f as u16);
+    *nf += 1;
+}
+
+/// The first `len` elements of a buffer that has been written up to there.
+///
+/// # Safety
+/// `buf[..len]` must be initialised.
+#[inline(always)]
+unsafe fn init<T>(buf: &[MaybeUninit<T>], len: usize) -> &[T] {
+    unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const T, len) }
+}
+
+/// The same, mutable.
+///
+/// # Safety
+/// `buf[..len]` must be initialised.
+#[inline(always)]
+unsafe fn init_mut<T>(buf: &mut [MaybeUninit<T>], len: usize) -> &mut [T] {
+    unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut T, len) }
+}
+
+/// Starts a buffer of `src.len()` elements with a copy of `src` (the rest is left alone).
+#[inline(always)]
+fn start_with<'a, T: Copy>(buf: &'a mut [MaybeUninit<T>], src: &[T]) -> &'a mut [T] {
+    for (d, s) in buf.iter_mut().zip(src) {
+        d.write(*s);
+    }
+    // SAFETY: the first src.len() elements were just written.
+    unsafe { init_mut(buf, src.len()) }
+}
+
+/// `hidden[c..c + L] += vals[k] * w2[ids[k] * h2 + c..]` for every k in order: each output is the same sequence of operations as a unit-by-unit
+/// loop, with the L outputs kept in registers.
+#[inline(always)]
+fn dense_block<const L: usize>(hidden: &mut [f32], w2: &[f32], h2: usize, ids: &[u16], vals: &[f32], c: usize) {
+    let mut o = [0f32; L];
+    o.copy_from_slice(&hidden[c..c + L]);
+    for (&i, &a) in ids.iter().zip(vals) {
+        let w = &w2[i as usize * h2 + c..][..L];
+        for l in 0..L {
+            o[l] += a * w[l];
+        }
+    }
+    hidden[c..c + L].copy_from_slice(&o);
+}
+
+/// Sums the rows `feats` of `w1` (each `stride` long) into `out`, a block of columns at a time so that the sums stay in registers while every row
+/// is read once. The sums are 16-bit wrapping adds, so the order does not matter and the result is the one a row-by-row sum gives.
+#[inline(always)]
+fn sum_rows(w1: &[i16], feats: &[u16], stride: usize, out: &mut [MaybeUninit<i16>]) {
+    #[inline(always)]
+    fn block<const L: usize>(w1: &[i16], feats: &[u16], stride: usize, c: usize, out: &mut [MaybeUninit<i16>]) {
+        let mut a = [0i16; L];
+        for &f in feats {
+            let row = &w1[f as usize * stride + c..][..L];
+            for l in 0..L {
+                a[l] = a[l].wrapping_add(row[l]);
+            }
+        }
+        for l in 0..L {
+            out[c + l].write(a[l]);
+        }
+    }
+    let mut c = 0;
+    while c + 64 <= stride {
+        block::<64>(w1, feats, stride, c, out);
+        c += 64;
+    }
+    while c + 16 <= stride {
+        block::<16>(w1, feats, stride, c, out);
+        c += 16;
+    }
+    while c + 8 <= stride {
+        block::<8>(w1, feats, stride, c, out);
+        c += 8;
+    }
+    while c < stride {
+        block::<1>(w1, feats, stride, c, out);
+        c += 1;
     }
 }
 
@@ -192,17 +272,19 @@ impl Net {
         &self, grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState, v: &VoronoiResult, mine: &BitBoard<W, N>, theirs: &BitBoard<W, N>, hand: i32,
     ) -> f32 {
         let (h1, n) = (self.h1, (self.w * self.h) as usize);
-        let mut acc = [0f32; MAX_H1];
-        let acc = &mut acc[..h1];
-        acc.copy_from_slice(&self.b1);
+        let mut acc = [MaybeUninit::<f32>::uninit(); MAX_H1];
+        let acc = start_with(&mut acc, &self.b1);
         let stride = h1 + self.lw;
-        let mut rows = [0i16; MAX_H1 + MAX_NB];
-        let rows = &mut rows[..stride];
-
+        // The active features (rows of w1) are listed first and summed afterwards.
+        let mut feats = [MaybeUninit::<u16>::uninit(); MAX_FEATS];
+        let mut nf = 0usize;
+        let mut push = |f: usize| {
+            feats[nf].write(f as u16);
+            nf += 1;
+        };
         let mut add = |plane: usize, cell: usize| {
             if let Some(r) = self.rank[plane] {
-                let f = r * n + cell;
-                add_row(rows, &self.w1[f * stride..(f + 1) * stride]);
+                push(r * n + cell);
             }
         };
         let cell_of = |p: snake_domain::Point| (p.y * self.w + p.x) as usize;
@@ -235,14 +317,21 @@ impl Net {
             }
         }
         for (plane, bits) in [(14, &grid.food), (15, mine), (16, theirs)] {
+            let Some(r) = self.rank[plane] else { continue };
             for (i, &word) in bits.words.iter().enumerate().take(n.div_ceil(64)) {
                 let mut word = word;
                 while word != 0 {
-                    add(plane, i * 64 + word.trailing_zeros() as usize);
+                    add_feature(&mut feats, &mut nf, r * n + i * 64 + word.trailing_zeros() as usize);
                     word &= word - 1;
                 }
             }
         }
+        let mut rows = [MaybeUninit::<i16>::uninit(); MAX_H1 + MAX_NB];
+        // SAFETY: feats[..nf] were written by `add` and `add_feature`; sum_rows writes every element of rows[..stride].
+        let rows = unsafe {
+            sum_rows(&self.w1, init(&feats, nf), stride, &mut rows[..stride]);
+            init(&rows, stride)
+        };
 
         let wide = self.n_scalars > N_SCALARS;
         let (my_len, en_len) = (me.body.len() as f32, enemy.body.len() as f32);
@@ -303,17 +392,33 @@ impl Net {
             bk = bk * 2 + self.sealed_now(grid, me, enemy, &blocked) as usize;
         }
         let h2 = self.h2;
-        let mut hidden = [0f32; MAX_H2];
-        let hidden = &mut hidden[..h2];
-        hidden.copy_from_slice(&self.b2[bk * h2..(bk + 1) * h2]);
+        let mut hidden = [MaybeUninit::<f32>::uninit(); MAX_H2];
+        let hidden = start_with(&mut hidden, &self.b2[bk * h2..(bk + 1) * h2]);
         let w2 = &self.w2[bk * h1 * h2..(bk + 1) * h1 * h2];
+        // The units that are not zero, in order (no branch on the value: it is unpredictable), then every output summed over them in registers.
+        let mut ids = [MaybeUninit::<u16>::uninit(); MAX_H1];
+        let mut vals = [MaybeUninit::<f32>::uninit(); MAX_H1];
+        let mut m = 0;
         for (i, a) in acc.iter().enumerate() {
             let a = a.clamp(0.0, 1.0);
-            if a != 0.0 {
-                for (o, w) in hidden.iter_mut().zip(&w2[i * h2..(i + 1) * h2]) {
-                    *o += a * w;
-                }
-            }
+            ids[m].write(i as u16);
+            vals[m].write(a);
+            m += (a != 0.0) as usize;
+        }
+        // SAFETY: the first m entries were written (m <= i, so the writes above stay inside the arrays).
+        let (ids, vals) = unsafe { (init(&ids, m), init(&vals, m)) };
+        let mut c = 0;
+        while c + 32 <= h2 {
+            dense_block::<32>(hidden, w2, h2, ids, vals, c);
+            c += 32;
+        }
+        while c + 16 <= h2 {
+            dense_block::<16>(hidden, w2, h2, ids, vals, c);
+            c += 16;
+        }
+        while c + 8 <= h2 {
+            dense_block::<8>(hidden, w2, h2, ids, vals, c);
+            c += 8;
         }
         let mut out = self.b3[bk];
         for (o, w) in hidden.iter().zip(&self.w3[bk * h2..(bk + 1) * h2]) {
