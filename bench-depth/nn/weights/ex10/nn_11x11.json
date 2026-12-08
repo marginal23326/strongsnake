@@ -1,0 +1,1 @@
+{"board": "11x11", "buckets": 8, "contact": 2, "sealed": false, "linear": false, "hidden": 64, "hidden2": 32, "groups": 15, "features": 1, "eval_per_logit": 518108.7106027052, "test_positions": 64}
