@@ -264,6 +264,10 @@ def main():
     ap.add_argument("--batch", type=int, default=16384)
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--lam", type=float, default=0.5, help="weight of the game result against the teacher score in the target")
+    ap.add_argument("--td", type=float, default=0.0,
+                    help="share of the teacher part of the target that comes from the teacher score of the same snake --td-steps samples later in the "
+                         "same game (about 12 turns each) instead of from this position; a game that ends first uses its result there (0 = off)")
+    ap.add_argument("--td-steps", type=int, default=1, help="how many samples ahead --td looks")
     ap.add_argument("--max-pos", type=int, default=0, help="use at most this many positions (0 = all)")
     ap.add_argument("--val-every", type=int, default=25, help="every this many games, one goes to validation")
     ap.add_argument("--seed", type=int, default=1)
@@ -374,7 +378,15 @@ def main():
             idx, p = tr_idx[sel // 2], torch.as_tensor(sel % 2, device=dev).long()
             flip = int(np.random.randint(8 if can_transpose else 4))
             x, sc, z, ev, sd, te, _ = batch(idx, p, flip)
-            target = a_.lam * z + (1 - a_.lam) * torch.sigmoid(a_teach * te.clamp(-1e6, 1e6))
+            teach = torch.sigmoid(a_teach * te.clamp(-1e6, 1e6))
+            if a_.td > 0:
+                # The teacher's verdict a few turns later says more about this position than the verdict now: it saw further and knows how the game went.
+                jdx = np.minimum(idx + a_.td_steps, len(a) - 1)
+                ok = torch.as_tensor((idx + a_.td_steps < len(a)) & (game[jdx] == game[idx]), device=dev)
+                jt = torch.as_tensor(jdx, device=dev)
+                te2 = torch.where(p == 0, allf["t0"][jt], allf["t1"][jt]).float()
+                teach = (1 - a_.td) * teach + a_.td * torch.where(ok, torch.sigmoid(a_teach * te2.clamp(-1e6, 1e6)), z)
+            target = a_.lam * z + (1 - a_.lam) * teach
             logit = a_eval * ev.clamp(-1e6, 1e6) + net(x, sc)
             loss = bce(logit, target)
             opt.zero_grad(set_to_none=True)

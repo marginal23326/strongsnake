@@ -21,3 +21,7 @@ steps apart, so close fights and far-apart positions get their own upper layers.
 step into next turn is reachable from the other head; a segment that frees its cell this turn does not close it). The engine finds this out with a
 flood fill over the free cells that stops as soon as the rooms meet, which is the usual case, so the cost is small but not zero. The flag is bit 15 of the
 `SNN2` flags, so older files still load. `--buckets 4 --contact 2 --sealed` is 16 buckets, the most the engine has room for.
+
+`--td M [--td-steps S]` changes the target: a share M of its teacher part comes from the teacher score of the same snake S samples later in the same game
+(about 12 turns each) instead of from this position, and from the game result when the game ends first. The later verdict has seen further and knows how
+the game went, which makes the label less noisy in the middle of a game. 0 (the default) is the target as before.
