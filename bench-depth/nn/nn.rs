@@ -30,6 +30,8 @@ use crate::{bitboard::BitBoard, grid::Grid, model::AgentState, voronoi::VoronoiR
 
 /// Percent of the net's correction added to the score.
 const NN_PERCENT: i32 = 100;
+/// The net is used only where the total length of the two snakes is in [lo, hi) (nn_variants.py sets this for the nn_gate_<lo>_<hi> variants).
+const NN_GATE: (i32, i32) = (0, i32::MAX);
 /// The correction never moves the score by more than this (100 territory cells at the default unit).
 const NN_CAP: f32 = 326_500.0;
 
@@ -533,6 +535,12 @@ pub fn delta<const W: usize, const N: usize>(
 ) -> i32 {
     if HAND_ONLY.with(|h| h.get()) {
         return 0;
+    }
+    if NN_GATE != (0, i32::MAX) {
+        let total = me.body.len() as i32 + enemy.body.len() as i32;
+        if total < NN_GATE.0 || total >= NN_GATE.1 {
+            return 0;
+        }
     }
     let nets = NETS.get_or_init(|| WEIGHTS.iter().map(|&(_, _, bytes)| parse(bytes)).collect());
     let Some(net) = nets.iter().find(|n| n.w == grid.width && n.h == grid.height) else {

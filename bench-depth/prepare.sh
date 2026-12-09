@@ -28,6 +28,7 @@
 #                room replaces the search's if it fills <margin> more (bench-depth/fill_variants.py, fill_solver.rs explain it); changes play, costs time only in sealed positions
 #   edges_<P>, core_<P>  territory shape from the Tron post-mortem (a1k0n): P/100 cell per edge inside each territory; dead-end branches but the
 #                longest not counted, P percent of the difference added (bench-depth/shape_variants.py explains them); change play, a few bit operations per eval
+#   nn_gate_<LO>_<HI>[@<tag>]  the net only while the two snakes' total length is in [LO, HI) (HI 999 = no limit), the hand eval alone elsewhere: cheaper there
 #   nn, nn_<P>, nn@<tag>   the learned eval correction (bench-depth/nn: gen.py makes data, train.py trains, nn_variants.py explains the variant): the net's
 #                output added to every leaf eval, in full or at P percent; needs nets in bench-depth/nn/weights; changes play, costs time per leaf
 #   patch        bench-depth/candidate.patch applied (a diff against the repo root; the file is not shipped)

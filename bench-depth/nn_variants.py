@@ -6,6 +6,9 @@
   nn        the net's correction added to every leaf eval, in full
   nn_<P>    the same at P percent of its size (nn_50: half the correction)
   nn@<tag>, nn_<P>@<tag>   the nets in bench-depth/nn/weights/<tag>/ instead of the ones in bench-depth/nn/weights/ (to keep several side by side)
+  nn_gate_<LO>_<HI>, nn_gate_<LO>_<HI>@<tag>   the net only where the two snakes' total length is at least LO and below HI (HI 999 = no upper
+            limit); elsewhere the hand eval alone, which is cheaper, so the search goes deeper there at equal time. The check is made at every
+            leaf, and the total length hardly differs between the leaves of one search
 
 Weights come from bench-depth/nn/weights/ (nn_<w>x<h>.bin, and the .test file next to it, which train.py writes); a board without a
 file is played as before. The engine gets src/nn.rs (bench-depth/nn/nn.rs with the weights files baked in), the files under
@@ -25,13 +28,17 @@ def swap(text, path, old, new, what):
 
 
 def apply(src, variant):
-    percent = 100
+    percent, gate = 100, (0, 1_000_000)
     variant, _, tag = variant.partition("@")
     if variant != "nn":
-        head, _, arg = variant.partition("_")
-        if head != "nn" or not arg.isdigit():
-            sys.exit(f"unknown nn variant: {variant}")
-        percent = int(arg)
+        m = re.fullmatch(r"nn_gate_(\d+)_(\d+)", variant)
+        if m:
+            gate = (int(m[1]), int(m[2]))
+        else:
+            head, _, arg = variant.partition("_")
+            if head != "nn" or not arg.isdigit():
+                sys.exit(f"unknown nn variant: {variant}")
+            percent = int(arg)
     folder = f"{HERE}/nn/weights" + (f"/{tag}" if tag else "")
     weights = sorted(glob.glob(f"{folder}/nn_*x*.bin"))
     if not weights:
@@ -51,6 +58,7 @@ def apply(src, variant):
     text = swap(text, "nn.rs", "    /*WEIGHTS*/\n", "\n".join(entries) + "\n", "weights marker")
     text = swap(text, "nn.rs", "        /*TESTS*/\n", "\n".join(tests) + ("\n" if tests else ""), "tests marker")
     text = swap(text, "nn.rs", "const NN_PERCENT: i32 = 100;", f"const NN_PERCENT: i32 = {percent};", "percent constant")
+    text = swap(text, "nn.rs", "const NN_GATE: (i32, i32) = (0, i32::MAX);", f"const NN_GATE: (i32, i32) = ({gate[0]}, {gate[1]});", "gate constant")
     open(f"{src}/nn.rs", "w").write(text)
 
     lib = f"{src}/lib.rs"
