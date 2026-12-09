@@ -28,8 +28,8 @@ on:
         description: "Passes over the data"
         default: "6"
       lam:
-        description: "Weight of the game result against the teacher score in the training target (1 = result only)"
-        default: "0.5"
+        description: "Weight of the game result against the teacher score in the training target (1 = result only; 0.2 won in benches)"
+        default: "0.2"
       max_pos:
         description: "Use at most this many positions per board (0 = all)"
         default: "0"
