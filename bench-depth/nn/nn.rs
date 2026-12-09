@@ -7,9 +7,12 @@
 //! The feature definition is repeated in train.py (`build`) and has to stay in step with it: the test at the bottom feeds positions that
 //! train.py wrote, with the outputs it computed, through the code below and compares.
 //!
-//! The first layer is the cost (about 150 rows of the weight matrix are summed per position, which is memory bound), so its weights are
+//! The first layer is the cost (rows of the weight matrix are summed per position, which is memory bound), so its weights are
 //! rounded to 16 bits when the file is loaded and summed in 16 bits: the scale is chosen so that even the 2 * cells largest weights of a
-//! unit (the most features that can be active) cannot overflow. The files stay in f32.
+//! unit (the most features that can be active) cannot overflow. The files stay in f32. The territory planes, which hold most of the active
+//! cells, are summed 4 cells per row through tiles built at load time (`with_tiles`); the sums are wrapping integer sums, so they do not
+//! depend on the order or the grouping, and the result is the same as adding the cells one by one. The float parts keep their order of operations
+//! (one unit at a time, the dense numbers, then the sparse part, then the units in order), so a change here must not change any output bit.
 //!
 //! File layout (little endian): magic `SNN1`, u16 w, h, hidden1, hidden2, groups, scalars (12 or 16), f32 eval_per_logit; then f32 arrays
 //! b1[h1], scalar_w[scalars][h1], w1[feature][h1], b2[h2], w2[h1][h2], w3[h2], b3.
@@ -75,6 +78,9 @@ struct Net {
     /// The first layer's weights, [feature][h1 + lw], rounded to i16: weight = value / w1_scale.
     w1: Vec<i16>,
     w1_scale: f32,
+    /// Row of `w1` where the territory tiles start, and how many tiles (groups of 4 cells) a territory plane has (see `with_tiles`).
+    tile_base: usize,
+    tile_groups: usize,
     b2: Vec<f32>,
     w2: Vec<f32>,
     w3: Vec<f32>,
@@ -121,13 +127,42 @@ fn parse(bytes: &[u8]) -> Net {
     let scalar_w = take(scalars * h1);
     let w1_f32 = take(inputs * (h1 + lw));
     let (w1, w1_scale) = quantize(&w1_f32, h1 + lw, 2 * (w * h));
+    let (w1, tile_base, tile_groups) = with_tiles(w1, h1 + lw, &rank, w * h);
     let lin_s = take(if linear { scalars * nb } else { 0 });
     let b2 = take(nb * h2);
     let w2 = take(nb * h2 * h1);
     let w3 = take(nb * h2);
     let b3 = take(nb);
     assert_eq!(at, bytes.len(), "net file has the wrong size");
-    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, nb, edges, contact, sealed, lw, lin_s, rank, eval_per_logit, b1, scalar_w, w1, w1_scale, w2, b2, w3, b3 }
+    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, nb, edges, contact, sealed, lw, lin_s, rank, eval_per_logit, b1, scalar_w, w1, w1_scale, tile_base, tile_groups, w2, b2, w3, b3 }
+}
+
+/// Appends the territory tiles to the first layer's rows. A territory plane (mine, theirs) is looked at 4 cells at a time: for every group of 4
+/// cells and every pattern of them being set there is a row, the sum of the rows of those cells (a wrapping 16-bit sum, so the same as adding the
+/// cells one by one). A position then needs one row per group instead of one per cell. Returns the rows, the index of the first tile
+/// (2 planes x groups x 16 patterns, pattern 0 unused) and the number of groups.
+fn with_tiles(mut w1: Vec<i16>, stride: usize, rank: &[Option<usize>; N_PLANES], n: usize) -> (Vec<i16>, usize, usize) {
+    let groups = n.div_ceil(4);
+    let base = w1.len() / stride;
+    w1.resize(w1.len() + 2 * groups * 16 * stride, 0);
+    for (slot, plane) in [15usize, 16].into_iter().enumerate() {
+        let Some(r) = rank[plane] else { continue };
+        for g in 0..groups {
+            for pattern in 1..16usize {
+                let row = base + (slot * groups + g) * 16 + pattern;
+                for bit in 0..4 {
+                    let cell = 4 * g + bit;
+                    if pattern >> bit & 1 == 1 && cell < n {
+                        let f = r * n + cell;
+                        for j in 0..stride {
+                            w1[row * stride + j] = w1[row * stride + j].wrapping_add(w1[f * stride + j]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (w1, base, groups)
 }
 
 /// The weights as i16 and the scale: no sum of `max_active` weights of one column (`stride` columns per feature) can leave the i16 range.
@@ -189,6 +224,23 @@ fn start_with<'a, T: Copy>(buf: &'a mut [MaybeUninit<T>], src: &[T]) -> &'a mut 
     }
     // SAFETY: the first src.len() elements were just written.
     unsafe { init_mut(buf, src.len()) }
+}
+
+/// `acc[c..c + L] += scalar_w[s * h1 + c..] * xs[s]` for every s in order, then `+= rows[c..] as f32 * inv_scale`, with the L sums in registers.
+#[inline(always)]
+fn first_block<const L: usize>(acc: &mut [f32], scalar_w: &[f32], h1: usize, xs: &[f32], rows: &[i16], inv_scale: f32, c: usize) {
+    let mut o = [0f32; L];
+    o.copy_from_slice(&acc[c..c + L]);
+    for (s, &x) in xs.iter().enumerate() {
+        let w = &scalar_w[s * h1 + c..][..L];
+        for l in 0..L {
+            o[l] += w[l] * x;
+        }
+    }
+    for l in 0..L {
+        o[l] += rows[c + l] as f32 * inv_scale;
+    }
+    acc[c..c + L].copy_from_slice(&o);
 }
 
 /// `hidden[c..c + L] += vals[k] * w2[ids[k] * h2 + c..]` for every k in order: each output is the same sequence of operations as a unit-by-unit
@@ -316,14 +368,25 @@ impl Net {
                 add(base + bucket, cell);
             }
         }
-        for (plane, bits) in [(14, &grid.food), (15, mine), (16, theirs)] {
-            let Some(r) = self.rank[plane] else { continue };
-            for (i, &word) in bits.words.iter().enumerate().take(n.div_ceil(64)) {
+        if let Some(r) = self.rank[14] {
+            for (i, &word) in grid.food.words.iter().enumerate().take(n.div_ceil(64)) {
                 let mut word = word;
                 while word != 0 {
                     add_feature(&mut feats, &mut nf, r * n + i * 64 + word.trailing_zeros() as usize);
                     word &= word - 1;
                 }
+            }
+        }
+        // Territory, a tile of 4 cells at a time; a tile with no cell set is not added (counted without a branch: it is unpredictable).
+        for (slot, plane, bits) in [(0usize, 15usize, mine), (1, 16, theirs)] {
+            if self.rank[plane].is_none() {
+                continue;
+            }
+            let first = self.tile_base + slot * self.tile_groups * 16;
+            for g in 0..self.tile_groups {
+                let pattern = ((bits.words[g >> 4] >> ((g & 15) * 4)) & 0xF) as usize;
+                feats[nf].write((first + g * 16 + pattern) as u16);
+                nf += (pattern != 0) as usize;
             }
         }
         let mut rows = [MaybeUninit::<i16>::uninit(); MAX_H1 + MAX_NB];
@@ -371,15 +434,21 @@ impl Net {
             scalars[14] = moves(b) / 3.0;
             scalars[15] = (n as u32 - (occupied | *mine | *theirs).count_ones()) as f32 / n as f32;
         }
-        for (s, &x) in scalars.iter().take(self.n_scalars).enumerate() {
-            for (a, w) in acc.iter_mut().zip(&self.scalar_w[s * h1..(s + 1) * h1]) {
-                *a += w * x;
-            }
-        }
-
+        // Per unit: the bias, then the dense numbers in order, then the sparse part (the same sequence of operations as always), a block of units at a time.
         let inv_scale = 1.0 / self.w1_scale;
-        for (a, r) in acc.iter_mut().zip(rows.iter()) {
-            *a += *r as f32 * inv_scale;
+        let xs = &scalars[..self.n_scalars];
+        let mut c = 0;
+        while c + 32 <= h1 {
+            first_block::<32>(acc, &self.scalar_w, h1, xs, rows, inv_scale, c);
+            c += 32;
+        }
+        while c + 16 <= h1 {
+            first_block::<16>(acc, &self.scalar_w, h1, xs, rows, inv_scale, c);
+            c += 16;
+        }
+        while c + 8 <= h1 {
+            first_block::<8>(acc, &self.scalar_w, h1, xs, rows, inv_scale, c);
+            c += 8;
         }
         // The phase bucket picks the upper layers (and the linear column).
         let total = me.body.len() as i32 + enemy.body.len() as i32;
