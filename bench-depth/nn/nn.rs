@@ -17,8 +17,9 @@
 //! File layout (little endian): magic `SNN1`, u16 w, h, hidden1, hidden2, groups, scalars (12 or 16), f32 eval_per_logit; then f32 arrays
 //! b1[h1], scalar_w[scalars][h1], w1[feature][h1], b2[h2], w2[h1][h2], w3[h2], b3.
 //!
-//! `SNN2` is the same header followed by u16 buckets (nb), u16 flags (bit 0: linear path; bit 15: sealed split; the rest: contact distance,
-//! 0 = none) and the u16 edges (nb / m - 1 of them, m = 2 for a contact distance and 2 more for the sealed split), and then
+//! `SNN2` is the same header followed by u16 buckets (nb), u16 flags (bit 0: linear path; bit 15: sealed split; bit 14: territory bands, with
+//! bit 13 set for the `dist` rule and clear for `margin`; the rest: contact distance, 0 = none) and the u16 edges (nb / m - 1 of them, m = 2 for a
+//! contact distance and 2 more for the sealed split), then with bands an i16 limit T (see `Bands`), and then
 //! b1[h1], scalar_w[scalars][h1], w1[feature][h1 + lw], (linear only: lin_s[scalars][nb]), b2[nb][h2], w2[nb][h1][h2], w3[nb][h2], b3[nb]
 //! with lw = nb when linear (the extra columns of w1 are the linear path: one per bucket, rounded with the same scale) and 0 otherwise.
 //! The bucket of a position is the number of edges that the total length of the two snakes is at or above; with a contact distance it is twice
@@ -39,7 +40,7 @@ const NN_CAP: f32 = 326_500.0;
 /// that hold no snake and belong to neither territory); the file says which.
 const N_SCALARS: usize = 12;
 const N_SCALARS_2: usize = 16;
-const N_PLANES: usize = 17;
+const N_PLANES: usize = 19;
 const UNIT_SCALE: f32 = 65_300.0;
 /// Turns until a body segment frees its cell: 1 | 2 | 3-4 | 5-7 | 8-12 | 13+ (bucket = number of edges <= ttl).
 const BODY_EDGES: [i32; 5] = [2, 3, 5, 8, 13];
@@ -70,6 +71,8 @@ struct Net {
     /// Every bucket is split again by whether the two snakes are in separate rooms.
     sealed: bool,
     lw: usize,
+    /// Territory bands, if the net has them.
+    bands: Option<Bands>,
     /// The linear path's weights for the dense numbers, [scalar][bucket] (empty without the linear path).
     lin_s: Vec<f32>,
     /// Row of the weight matrix for each plane (None: the plane is switched off).
@@ -89,6 +92,46 @@ struct Net {
     b3: Vec<f32>,
 }
 
+/// Territory cells that a rule picks get planes of their own (17, 18), apart from the plain territory planes (15, 16). The rule, by Manhattan distance
+/// with `d_o` the distance to the cell's owner's head and `d_e` to the other head: `margin` picks the cell when d_e - d_o <= T (near the border
+/// between the territories), `dist` when d_o >= T (far from its owner). The tiles still add the plain row for every territory cell, so a picked cell
+/// adds one more row, the difference of the two (a row of `w1` from `delta_base`, [side][cell]); the sum is the same as using the picked plane.
+struct Bands {
+    delta_base: usize,
+    /// u64 words per cell set.
+    words: usize,
+    /// For a pair of heads (owner, other), at [(owner * n + other) * words..]: the picked cells.
+    table: Vec<u64>,
+}
+
+fn with_bands(mut w1: Vec<i16>, stride: usize, rank: &[Option<usize>; N_PLANES], w: usize, h: usize, dist_rule: bool, limit: i32) -> (Vec<i16>, Bands) {
+    let n = w * h;
+    let delta_base = w1.len() / stride;
+    w1.resize(w1.len() + 2 * n * stride, 0);
+    for slot in 0..2 {
+        let (Some(plain), Some(special)) = (rank[15 + slot], rank[17 + slot]) else { continue };
+        for cell in 0..n {
+            for j in 0..stride {
+                w1[(delta_base + slot * n + cell) * stride + j] = w1[(special * n + cell) * stride + j].wrapping_sub(w1[(plain * n + cell) * stride + j]);
+            }
+        }
+    }
+    let words = n.div_ceil(64);
+    let dist = |a: usize, b: usize| ((a % w).abs_diff(b % w) + (a / w).abs_diff(b / w)) as i32;
+    let mut table = vec![0u64; n * n * words];
+    for owner in 0..n {
+        for other in 0..n {
+            for cell in 0..n {
+                let (d_o, d_e) = (dist(owner, cell), dist(other, cell));
+                if if dist_rule { d_o >= limit } else { d_e - d_o <= limit } {
+                    table[(owner * n + other) * words + cell / 64] |= 1 << (cell % 64);
+                }
+            }
+        }
+    }
+    (w1, Bands { delta_base, words, table })
+}
+
 fn parse(bytes: &[u8]) -> Net {
     let new = &bytes[0..4] == b"SNN2";
     assert!(new || &bytes[0..4] == b"SNN1", "bad net file");
@@ -96,6 +139,8 @@ fn parse(bytes: &[u8]) -> Net {
     let (w, h, h1, h2, groups, scalars) = (u16_at(4), u16_at(6), u16_at(8), u16_at(10), u16_at(12) as u16, u16_at(14));
     assert!((scalars == N_SCALARS || scalars == N_SCALARS_2) && h1 % 8 == 0 && h1 <= MAX_H1 && h2 % 8 == 0 && h2 <= MAX_H2, "net file does not fit this engine");
     let eval_per_logit = f32::from_le_bytes(bytes[16..20].try_into().unwrap());
+    let flags = if new { u16_at(22) } else { 0 };
+    let has_bands = flags & 0x4000 != 0 && groups & 8 != 0;
     let mut rank = [None; N_PLANES];
     let mut next = 0;
     for (bit, planes) in GROUP_PLANES {
@@ -106,17 +151,25 @@ fn parse(bytes: &[u8]) -> Net {
             }
         }
     }
+    if has_bands {
+        rank[17] = Some(next);
+        rank[18] = Some(next + 1);
+        next += 2;
+    }
     let inputs = next * w * h;
-    let (mut nb, mut linear, mut contact, mut sealed, mut edges, mut at) = (1, false, 0, false, vec![], 20);
+    let (mut nb, mut linear, mut contact, mut sealed, mut edges, mut at, mut band_limit) = (1, false, 0, false, vec![], 20, 0);
     if new {
         nb = u16_at(20);
-        let flags = u16_at(22);
         linear = flags & 1 != 0;
         sealed = flags & 0x8000 != 0;
-        contact = ((flags & 0x7FFF) >> 1) as i32;
+        contact = ((flags & 0x1FFF) >> 1) as i32;
         let n_edges = nb / ((if contact > 0 { 2 } else { 1 }) * (if sealed { 2 } else { 1 })) - 1;
         edges = (0..n_edges).map(|i| u16_at(24 + 2 * i) as i32).collect();
         at = 24 + 2 * n_edges;
+        if flags & 0x4000 != 0 {
+            band_limit = i16::from_le_bytes([bytes[at], bytes[at + 1]]) as i32;
+            at += 2;
+        }
     }
     assert!(nb >= 1 && nb <= MAX_NB, "net file does not fit this engine");
     let lw = if linear { nb } else { 0 };
@@ -129,14 +182,21 @@ fn parse(bytes: &[u8]) -> Net {
     let scalar_w = take(scalars * h1);
     let w1_f32 = take(inputs * (h1 + lw));
     let (w1, w1_scale) = quantize(&w1_f32, h1 + lw, 2 * (w * h));
-    let (w1, tile_base, tile_groups) = with_tiles(w1, h1 + lw, &rank, w * h);
+    let (mut w1, tile_base, tile_groups) = with_tiles(w1, h1 + lw, &rank, w * h);
+    let bands = if has_bands {
+        let (rows, bands) = with_bands(w1, h1 + lw, &rank, w, h, flags & 0x2000 != 0, band_limit);
+        w1 = rows;
+        Some(bands)
+    } else {
+        None
+    };
     let lin_s = take(if linear { scalars * nb } else { 0 });
     let b2 = take(nb * h2);
     let w2 = take(nb * h2 * h1);
     let w3 = take(nb * h2);
     let b3 = take(nb);
     assert_eq!(at, bytes.len(), "net file has the wrong size");
-    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, nb, edges, contact, sealed, lw, lin_s, rank, eval_per_logit, b1, scalar_w, w1, w1_scale, tile_base, tile_groups, w2, b2, w3, b3 }
+    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, nb, edges, contact, sealed, lw, bands, lin_s, rank, eval_per_logit, b1, scalar_w, w1, w1_scale, tile_base, tile_groups, w2, b2, w3, b3 }
 }
 
 /// Appends the territory tiles to the first layer's rows. A territory plane (mine, theirs) is looked at 4 cells at a time: for every group of 4
@@ -389,6 +449,20 @@ impl Net {
                 let pattern = ((bits.words[g >> 4] >> ((g & 15) * 4)) & 0xF) as usize;
                 feats[nf].write((first + g * 16 + pattern) as u16);
                 nf += (pattern != 0) as usize;
+            }
+        }
+        // Territory cells the band rule picks add the difference of the picked plane's row and the plain one.
+        if let Some(b) = &self.bands {
+            let (mh, eh) = (cell_of(me.body.head()), cell_of(enemy.body.head()));
+            for (slot, bits, owner, other) in [(0usize, mine, mh, eh), (1, theirs, eh, mh)] {
+                let picked = &b.table[(owner * n + other) * b.words..][..b.words];
+                for (i, &p) in picked.iter().enumerate() {
+                    let mut word = bits.words[i] & p;
+                    while word != 0 {
+                        add_feature(&mut feats, &mut nf, b.delta_base + slot * n + i * 64 + word.trailing_zeros() as usize);
+                        word &= word - 1;
+                    }
+                }
             }
         }
         let mut rows = [MaybeUninit::<i16>::uninit(); MAX_H1 + MAX_NB];

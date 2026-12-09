@@ -22,6 +22,13 @@ step into next turn is reachable from the other head; a segment that frees its c
 flood fill over the free cells that stops as soon as the rooms meet, which is the usual case, so the cost is small but not zero. The flag is bit 15 of the
 `SNN2` flags, so older files still load. `--buckets 4 --contact 2 --sealed` is 16 buckets, the most the engine has room for.
 
+`--bands margin:T` or `--bands dist:T` splits the territory planes by how far a cell is from the heads (Manhattan distance; `d_o` = to the cell's owner's
+head, `d_e` = to the other head). `margin:T` puts a cell into the "special" territory plane when `d_e - d_o <= T` (close to the border between the two
+territories), `dist:T` when `d_o >= T` (far from its owner); the rest stay in the plain plane. It adds two planes (17, 18) but each cell is still in exactly one
+territory plane, so the first layer sums the same number of rows; the engine only adds one extra "difference" row per special cell, which costs about 10% per
+node in our test, so judge it with an equal-time bench. Flags: bit 14 = bands, bit 13 = the `dist` rule, and an i16 T after the edges. `d_e - d_o` has the same
+parity as the head distance (always even), so for `margin` only even T give different nets. Needs the territory group (`--groups` bit 8, the default).
+
 `--td M [--td-steps S]` changes the target: a share M of its teacher part comes from the teacher score of the same snake S samples later in the same game
 (about 12 turns each) instead of from this position, and from the game result when the game ends first. The later verdict has seen further and knows how
 the game went, which makes the label less noisy in the middle of a game. 0 (the default) is the target as before.

@@ -46,8 +46,20 @@ def rec_dtype(n):
                      ("t0", "<i4"), ("t1", "<i4"), ("ft0", "<i2"), ("ft1", "<i2"), ("cells", "<u2", (n,))])
 
 
-def enabled_planes(groups):
-    return [p for bit, planes in sorted(GROUP_PLANES.items()) if groups & bit for p in planes]
+def enabled_planes(groups, bands=None):
+    planes = [p for bit, planes in sorted(GROUP_PLANES.items()) if groups & bit for p in planes]
+    return planes + [17, 18] if bands and groups & 8 else planes     # the territory cells the band rule picks have planes of their own
+
+
+def parse_bands(text):
+    """`--bands margin:T` or `dist:T` -> ("margin" | "dist", T), or None. A territory cell is "special" (its own plane, apart from the plain
+    territory ones) when, by Manhattan distance, the owner is at most T cells nearer to it than the other head (margin: the cells near the
+    border between the territories), or at least T cells from its own head (dist: the far ones). nn.rs makes the same split."""
+    if not text:
+        return None
+    kind, _, t = text.partition(":")
+    assert kind in ("margin", "dist") and t.lstrip("-").isdigit(), "--bands wants margin:T or dist:T"
+    return kind, int(t)
 
 
 def load(paths, w, h, max_pos):
@@ -105,7 +117,7 @@ def sealed_of(cells, len0, len1, w, h):
     return ~(reach & goal).flatten(1).any(1)
 
 
-def build(cells, p, f, flip, w, h, groups, planes_on, n_scalars=N_SCALARS, with_dist=False):
+def build(cells, p, f, flip, w, h, groups, planes_on, n_scalars=N_SCALARS, with_dist=False, bands=None):
     """Input planes and scalars for a batch. `cells` is (B, N) int; `p` (B,) is 0 when snake 0 is "me", 1 otherwise; `f` holds the header columns."""
     B = cells.shape[0]
     n = w * h
@@ -136,7 +148,16 @@ def build(cells, p, f, flip, w, h, groups, planes_on, n_scalars=N_SCALARS, with_
     planes = [mine & (k == 0), theirs & (k == 0)]
     planes += [my_body & (my_b == b) for b in range(6)]
     planes += [en_body & (en_b == b) for b in range(6)]
-    planes += [content == 1, terr == me_id, terr == en_id]
+    own, ene = terr == me_id, terr == en_id
+    if bands:
+        kind, limit = bands
+        xs_, ys_ = (torch.arange(n, device=c.device) % w).float(), (torch.arange(n, device=c.device) // w).float()
+        head_xy = [((pl.float() * xs_).sum(1, keepdim=True), (pl.float() * ys_).sum(1, keepdim=True)) for pl in planes[:2]]
+        dm, de = [(xs_[None] - hx).abs() + (ys_[None] - hy).abs() for hx, hy in head_xy]
+        sp_me, sp_en = ((de - dm) <= limit, (dm - de) <= limit) if kind == "margin" else (dm >= limit, de >= limit)
+        planes += [content == 1, own & ~sp_me, ene & ~sp_en, own & sp_me, ene & sp_en]
+    else:
+        planes += [content == 1, own, ene]
     x = torch.stack(planes, 1)[:, planes_on].float().reshape(B, -1)
     my_t = (terr == me_id).sum(1).float()
     en_t = (terr == en_id).sum(1).float()
@@ -271,6 +292,8 @@ def main():
     ap.add_argument("--max-pos", type=int, default=0, help="use at most this many positions (0 = all)")
     ap.add_argument("--val-every", type=int, default=25, help="every this many games, one goes to validation")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--bands", default="",
+                    help="territory cells near the border (margin:T) or far from their owner (dist:T) get planes of their own, at no extra cost per cell (see parse_bands)")
     ap.add_argument("--sealed", action="store_true", help="also split every bucket by whether the two snakes are already in separate rooms (doubles the buckets)")
     a_ = ap.parse_args()
     torch.manual_seed(a_.seed)
@@ -288,7 +311,8 @@ def main():
     tr_idx, va_idx = np.flatnonzero(~is_val), np.flatnonzero(is_val)
     cells = torch.as_tensor(a["cells"].view(np.int16), device=dev)
     allf = view(a, np.arange(len(a)), dev)
-    planes_on = enabled_planes(a_.groups)
+    bands = parse_bands(a_.bands)
+    planes_on = enabled_planes(a_.groups, bands)
     nin = len(planes_on) * n
     n_scalars = N_SCALARS_2 if a_.features == 2 else N_SCALARS
     can_transpose = w == h
@@ -301,7 +325,7 @@ def main():
     def batch(idx, p, flip):
         idx_t = torch.as_tensor(idx, device=dev)
         f = {k: v[idx_t] for k, v in allf.items()}
-        x, sc = build(cells[idx_t], p, f, flip, w, h, a_.groups, planes_on, n_scalars, a_.contact > 0)
+        x, sc = build(cells[idx_t], p, f, flip, w, h, a_.groups, planes_on, n_scalars, a_.contact > 0, bands)
         if a_.sealed:
             sc = torch.cat([sc, sealed_all[idx_t][:, None].float()], 1)       # only the bucket choice reads this last column
         p0 = p == 0
@@ -423,11 +447,15 @@ def export(net, args, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch, w1_
     path = f"{args.out}/nn_{w}x{h}.bin"
     nb, h1, h2 = net.nb, args.hidden, args.hidden2
     with open(path, "wb") as f:
-        new = nb > 1 or net.linear
+        bands = parse_bands(args.bands)
+        new = nb > 1 or net.linear or bool(bands)
         f.write(struct.pack("<4sHHHHHHf", MAGIC2 if new else MAGIC, w, h, h1, h2, args.groups, N_SCALARS_2 if args.features == 2 else N_SCALARS, 1.0 / a_eval))
         if new:
-            f.write(struct.pack("<HH", nb, int(net.linear) + 2 * net.contact + (0x8000 if net.sealed else 0)))          # flags: bit 0 the linear path, bit 15 the sealed split, the rest the contact distance
+            flags = int(net.linear) + 2 * net.contact + (0x8000 if net.sealed else 0) + (0x4000 + (0x2000 if bands[0] == "dist" else 0) if bands else 0)
+            f.write(struct.pack("<HH", nb, flags))          # flags: bit 0 the linear path, bit 15 the sealed split, bit 14 the territory bands (bit 13: dist, else margin), the rest the contact distance
             f.write(struct.pack(f"<{net.edges.numel()}H", *[int(e) for e in net.edges.tolist()]))
+            if bands:
+                f.write(struct.pack("<h", bands[1]))
         f.write(sd["l1.bias"].tobytes())
         f.write(np.ascontiguousarray(sd["ls.weight"].T).tobytes())     # [scalar][h1]
         first = torch.cat([net.l1.weight, net.lin.weight]) if net.linear else net.l1.weight
@@ -467,7 +495,7 @@ def export(net, args, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch, w1_
             for i, rec in enumerate(pick):
                 f.write(struct.pack("<Bf", pv, float(out[pv][i])))
                 f.write(a[rec: rec + 1].tobytes())
-    json.dump({"board": f"{w}x{h}", "buckets": nb, "contact": net.contact, "sealed": net.sealed, "linear": net.linear, "hidden": args.hidden, "hidden2": args.hidden2, "groups": args.groups, "features": args.features, "eval_per_logit": 1.0 / a_eval,
+    json.dump({"board": f"{w}x{h}", "buckets": nb, "contact": net.contact, "sealed": net.sealed, "bands": args.bands, "linear": net.linear, "hidden": args.hidden, "hidden2": args.hidden2, "groups": args.groups, "features": args.features, "eval_per_logit": 1.0 / a_eval,
                "test_positions": int(len(pick))}, open(f"{args.out}/nn_{w}x{h}.json", "w"))
 
 
