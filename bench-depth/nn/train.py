@@ -296,6 +296,8 @@ def main():
                          "same game (about 12 turns each) instead of from this position; a game that ends first uses its result there (0 = off)")
     ap.add_argument("--td-steps", type=int, default=1, help="how many samples ahead --td looks")
     ap.add_argument("--max-pos", type=int, default=0, help="use at most this many positions (0 = all)")
+    ap.add_argument("--tree-keep", type=float, default=1.0,
+                    help="use only this random share of the tree samples (0.1 = a tenth): they are a share of the data that changes how the net is spent, so it has to be tuned")
     ap.add_argument("--tree-only", action="store_true",
                     help="from a data file that holds tree samples (`gen --leaf`), use only the tree samples, not the game's own positions (files without any are used whole)")
     ap.add_argument("--val-every", type=int, default=25, help="every this many games, one goes to validation")
@@ -315,6 +317,9 @@ def main():
     t0 = time.time()
     a, game = load(paths, w, h, a_.max_pos, a_.tree_only)
     leaf = (a["flags"] & 2) != 0
+    if a_.tree_keep < 1.0 and leaf.any():
+        keep = ~leaf | (np.random.default_rng(a_.seed + 12345).random(len(a)) < a_.tree_keep)
+        a, game, leaf = a[keep], game[keep], leaf[keep]
     print(f"{len(a)} positions from {len(paths)} files, {len(np.unique(game))} games, loaded in {time.time() - t0:.0f} s; device {dev}")
     if leaf.any():
         print(f"{int(leaf.sum())} of the positions are tree samples: labelled by the teacher alone, never used for validation")
@@ -452,7 +457,8 @@ def main():
         noise = float(((g * math.sqrt(1 / 12) * math.sqrt(n) / scale) ** 2).sum().sqrt())
         if net.linear:
             noise = math.sqrt(noise ** 2 + (math.sqrt(1 / 12) * math.sqrt(n) / scale) ** 2)
-    print(f"engine rounding of the first layer: largest weight {float(w1.max()):.2f}, scale {scale:.0f}, output noise about {noise:.4f} logits (1 sigma)")
+    print(f"engine rounding of the first layer: largest weight {float(w1.max()):.2f}, scale {scale:.0f}, worst-case output noise about {noise:.4f} logits (1 sigma; "
+          f"measured on real positions it is about a tenth of that)")
 
     os.makedirs(a_.out, exist_ok=True)
     export(net, a_, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch, scale)
