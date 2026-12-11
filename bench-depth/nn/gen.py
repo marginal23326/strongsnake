@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs `harness gen` workers (one per core) for a number of minutes and leaves one gzip file of positions per worker.
 
-  python3 nn/gen.py --shard K [--workers 3] [--boards 11x11,16x9] [--depth 4] [--teacher 0] [--every 12] [--explore 2] [--minutes 20] --out data
+  python3 nn/gen.py --shard K [--workers 3] [--boards 11x11,16x9] [--depth 4] [--teacher 0] [--every 12] [--explore 2] [--leaf 0] [--minutes 20] --out data
 
 The record layout is described at the top of harness/src/datagen.rs. Seeds of worker k start at 5_000_000 + k * 100_000, so no two workers
 (or shards) share a game."""
@@ -21,6 +21,7 @@ def main():
     p.add_argument("--teacher", type=int, default=0)
     p.add_argument("--every", type=int, default=12)
     p.add_argument("--explore", type=float, default=2.0, help="percent of moves played at random (among moves that do not die at once)")
+    p.add_argument("--leaf", type=float, default=0.0, help="tree samples per sampled position (positions a few random turns away from it, labelled by the teacher; see datagen.rs)")
     p.add_argument("--minutes", type=int, default=20)
     p.add_argument("--max-turns", type=int, default=1500)
     p.add_argument("--max-games", type=int, default=10_000_000)
@@ -36,7 +37,7 @@ def main():
         if os.path.exists(raw):
             os.remove(raw)
         cmd = [BIN, "gen", str(5_000_000 + k * SEED_STRIDE), str(a.max_games), w, h, str(a.max_turns), str(a.depth), str(a.teacher),
-               str(a.every), str(a.explore), str(a.minutes * 60), raw]
+               str(a.every), str(a.explore), str(a.leaf), str(a.minutes * 60), raw]
         procs.append((subprocess.Popen(cmd), raw))
     bad = 0
     for proc, raw in procs:

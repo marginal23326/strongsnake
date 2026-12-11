@@ -21,6 +21,9 @@ on:
       explore:
         description: "Percent of moves played at random (among moves that do not die at once), for variety"
         default: "2"
+      leaf:
+        description: "Tree samples per sampled position: positions 2-6 turns of random play away from it, labelled by the teacher (0 = none)"
+        default: "0"
       minutes:
         description: "How long each worker keeps playing new games"
         default: "20"
@@ -56,7 +59,7 @@ jobs:
         working-directory: bench-depth
         run: >
           python3 nn/gen.py --shard ${{ matrix.shard }} --workers 3 --boards "${{ inputs.boards }}" --depth "${{ inputs.depth }}"
-          --teacher "${{ inputs.teacher }}" --every "${{ inputs.every }}" --explore "${{ inputs.explore }}" --minutes "${{ inputs.minutes }}"
+          --teacher "${{ inputs.teacher }}" --every "${{ inputs.every }}" --explore "${{ inputs.explore }}" --leaf "${{ inputs.leaf }}" --minutes "${{ inputs.minutes }}"
           --max-turns "${{ inputs.max_turns }}" --out data
       - uses: actions/upload-artifact@v7
         if: always()

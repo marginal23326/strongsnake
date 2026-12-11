@@ -29,6 +29,13 @@ territory plane, so the first layer sums the same number of rows; the engine onl
 node in our test, so judge it with an equal-time bench. Flags: bit 14 = bands, bit 13 = the `dist` rule, and an i16 T after the edges. `d_e - d_o` has the same
 parity as the head distance (always even), so for `margin` only even T give different nets. Needs the territory group (`--groups` bit 8, the default).
 
+Tree samples. The net is judged at the search's leaves, which are positions after moves nobody plays, while a game's own positions never get there. `nn-data` with
+`leaf` N (`gen.py --leaf N`) adds N more positions per sampled position: 2 to 6 turns of random play (moves that do not die at once) away from it, labelled
+by the teacher search like any other. They are written after the game's own records with flag bit 1, and the game itself is played and recorded exactly as
+without `leaf`. train.py trains on them with the teacher's score alone (they have no result of their own), never validates on them, and fits the scales and
+cuts the buckets on the game's own positions only, so a net trained with them is directly comparable. `--tree-only` leaves out the game's own positions of the
+files that have tree samples, so that only the samples are added to older data (`data_run="<mix runs> <leaf run>"`). `--td` does not work with them.
+
 `--td M [--td-steps S]` changes the target: a share M of its teacher part comes from the teacher score of the same snake S samples later in the same game
 (about 12 turns each) instead of from this position, and from the game result when the game ends first. The later verdict has seen further and knows how
 the game went, which makes the label less noisy in the middle of a game. 0 (the default) is the target as before.

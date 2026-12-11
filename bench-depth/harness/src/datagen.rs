@@ -1,15 +1,23 @@
-//! Training-data generator for a learned evaluation: `harness gen <seed0> <games> <w> <h> <max_turns> <depth> <teacher> <every> <explore_pct> <max_secs> <out>`.
+//! Training-data generator for a learned evaluation: `harness gen <seed0> <games> <w> <h> <max_turns> <depth> <teacher> <every> <explore_pct> <leaf> <max_secs> <out>`.
 //!
 //! Plays self-play games with the `base` build (both snakes at `depth`) and writes sampled positions, with how the game ended, to
 //! the binary file `out` (appended; one game at a time, so a killed worker leaves whole games). It changes nothing about how the
 //! engine plays except for the optional exploration: with probability `explore_pct`/100 a snake plays a random move that does not
 //! die at once instead of its search's move, which keeps the positions from being only those one deterministic line reaches.
 //!
+//! `leaf` > 0 also records tree samples: from every sampled position, `leaf` more positions (a fraction is a chance; 2.5 = two or three) are
+//! reached by playing 2 to 6 turns with both snakes making random moves that do not die at once, and each is labelled with the teacher search
+//! like any other. They look like what the search's leaves look like (positions after moves nobody would play) and a game's own moves never reach
+//! them. They are written after the game's own records, with flag bit 1 set; their `left` and result are those of the game they started from and
+//! mean nothing for them, so train.py takes only the teacher's score as their label. The game itself is played, and its own records written,
+//! exactly as with `leaf` 0 (the tree samples use random numbers of their own).
+//!
 //! A position is sampled every `every` turns (random phase per game, from turn 8 on). One record per position, both snakes in it:
 //!
 //!   header, 44 bytes, little endian
 //!     0  u8   w            1  u8   h           2  u16 turn          4  u16 left (turns from here to the end of the game)
-//!     6  i8   result of snake 0: +1 it won, 0 draw, -1 it lost      7  u8  flags (bit 0: the game hit the turn cap, so it was decided by length)
+//!     6  i8   result of snake 0: +1 it won, 0 draw, -1 it lost      7  u8  flags (bit 0: the game hit the turn cap, so it was decided by length;
+//!                                                                         bit 1: a tree sample, see above)
 //!     8  u8   health 0     9  u8   health 1    10 u16 length 0      12 u16 length 1      14 u16 food count
 //!     16 i32  score 0      20 i32  score 1     the search score at `depth` each snake's own search gave this position (from its own view)
 //!     24 i32  eval 0       28 i32  eval 1      the hand-written static eval (`heuristics::evaluate`, without any learned correction) from each snake's view
@@ -79,6 +87,8 @@ mod eng {
 
 const HEADER: usize = 44;
 const FIRST_SAMPLE_TURN: u32 = 8;
+/// A tree sample is this many turns (both snakes move) away from the game position it starts from, at least and at most.
+const LEAF_TURNS: (u64, u64) = (2, 6);
 
 struct Xorshift(u64);
 
@@ -108,6 +118,46 @@ fn safe_moves(bodies: &[Vec<(i32, i32)>], i: usize, w: i32, h: i32) -> Vec<Direc
             cell.0 >= 0 && cell.1 >= 0 && cell.0 < w && cell.1 < h && !bodies.iter().any(|b| b[..b.len() - 1].contains(&cell))
         })
         .collect()
+}
+
+/// The position `state` after a random line of play (both snakes moving at random among the moves that do not die at once); None when a snake dies on the way.
+fn leaf_line(state: &snake_domain::GameState, sim_rng: &snake_domain::LcgRng, rng: &mut Xorshift, w: i32, h: i32) -> Option<snake_domain::GameState> {
+    let mut s = state.clone();
+    let mut lrng = sim_rng.clone();
+    let turns = LEAF_TURNS.0 + rng.next() % (LEAF_TURNS.1 - LEAF_TURNS.0 + 1);
+    for _ in 0..turns {
+        let bodies: Vec<Vec<(i32, i32)>> = s.board.snakes.iter().map(|x| x.body.iter().map(|p| (p.x, p.y)).collect()).collect();
+        let mut intents = [Direction::Up; 2];
+        for i in 0..2 {
+            let safe = safe_moves(&bodies, i, w, h);
+            intents[i] = if safe.is_empty() { Direction::ALL[(rng.next() % 4) as usize] } else { safe[(rng.next() % safe.len() as u64) as usize] };
+        }
+        simulate_turn(&mut s, &intents, &mut lrng, SimConfig::default());
+        if s.board.snakes.iter().filter(|x| x.alive && !x.body.is_empty()).count() != 2 {
+            return None;
+        }
+    }
+    Some(s)
+}
+
+/// The record of a position: the hand eval, the teacher's score from each snake's view (a search at `teacher`, or at `depth` when there is no deeper one;
+/// `scores` are the game's own searches at `depth` when it has them), and the territory. `asym` counts how often the two views' territories differ.
+#[allow(clippy::too_many_arguments)]
+fn sample(
+    turn: u32, w: i32, h: i32, bodies: &[Vec<(i32, i32)>], hp: &[i32], food: &[(i32, i32)], scores: Option<[i32; 2]>, depth: usize, teacher: usize, asym: &mut u64,
+) -> Vec<u8> {
+    let evals = [0, 1].map(|i| eng::eval(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], food, w, h));
+    let search = |at: usize| [0, 1].map(|i| eng::decide(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], food, w, h, at).1);
+    let teach = if teacher > depth { search(teacher) } else { scores.unwrap_or_else(|| search(depth)) };
+    let scores = scores.unwrap_or(teach);
+    let (owner, ft0, ft1) = eng::territory(&bodies[0], hp[0], &bodies[1], hp[1], food, w, h);
+    // The same territory from snake 1's side must be the mirror image (counts: how often it is not).
+    let (back, bt1, bt0) = eng::territory(&bodies[1], hp[1], &bodies[0], hp[0], food, w, h);
+    let mirror = |o: u8| match o { 1 => 2, 2 => 1, x => x };
+    if back.iter().map(|&o| mirror(o)).ne(owner.iter().copied()) || (bt0, bt1) != (ft0, ft1) {
+        *asym += 1;
+    }
+    record(turn, w, h, bodies, hp, food, scores, evals, teach, &owner, [ft0, ft1])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -153,8 +203,8 @@ fn record(
 }
 
 pub fn run(a: &[String]) {
-    if a.len() != 13 {
-        eprintln!("usage: harness gen <seed0> <games> <w> <h> <max_turns> <depth> <teacher> <every> <explore_pct> <max_secs> <out>");
+    if a.len() != 14 {
+        eprintln!("usage: harness gen <seed0> <games> <w> <h> <max_turns> <depth> <teacher> <every> <explore_pct> <leaf> <max_secs> <out>");
         std::process::exit(2);
     }
     let seed0: u32 = a[2].parse().unwrap();
@@ -165,21 +215,24 @@ pub fn run(a: &[String]) {
     let teacher: usize = a[8].parse().unwrap();
     let every: u32 = a[9].parse::<u32>().unwrap().max(1);
     let explore: f64 = a[10].parse::<f64>().unwrap() / 100.0;
-    let max_secs: f64 = a[11].parse().unwrap();
-    let mut out = std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(&a[12]).expect("cannot open out"));
+    let leaf: f64 = a[11].parse::<f64>().unwrap().max(0.0);
+    let max_secs: f64 = a[12].parse().unwrap();
+    let mut out = std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(&a[13]).expect("cannot open out"));
     base::warm(w, h, depth.max(teacher));
 
     let started = Instant::now();
-    let (mut n_games, mut n_pos, mut asym) = (0u64, 0u64, 0u64);
+    let (mut n_games, mut n_pos, mut n_leaf, mut asym) = (0u64, 0u64, 0u64, 0u64);
     for g in 0..games {
         if started.elapsed().as_secs_f64() > max_secs {
             break;
         }
         let seed = seed0 + g;
         let mut rng = Xorshift(0x9E37_79B9_7F4A_7C15 ^ ((seed as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03)));
+        let mut leaf_rng = Xorshift(0xC2B2_AE3D_27D4_EB4F ^ ((seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
         let phase = (rng.next() % every as u64) as u32;
         let (mut state, mut sim_rng) = init_state(w, h, Start::Standard, seed);
         let mut records: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut leaves: Vec<(u32, Vec<u8>)> = Vec::new();
         while state.turn < max_turns && state.board.snakes.iter().filter(|s| s.alive && !s.body.is_empty()).count() == 2 {
             let food: Vec<(i32, i32)> = state.board.food.iter().map(|p| (p.x, p.y)).collect();
             let bodies: Vec<Vec<(i32, i32)>> = state.board.snakes.iter().map(|s| s.body.iter().map(|p| (p.x, p.y)).collect()).collect();
@@ -198,20 +251,17 @@ pub fn run(a: &[String]) {
                 }
             }
             if state.turn >= FIRST_SAMPLE_TURN && (state.turn + phase) % every == 0 {
-                let evals = [0, 1].map(|i| eng::eval(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], &food, w, h));
-                let teach = if teacher > depth {
-                    [0, 1].map(|i| eng::decide(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], &food, w, h, teacher).1)
-                } else {
-                    scores
-                };
-                let (owner, ft0, ft1) = eng::territory(&bodies[0], hp[0], &bodies[1], hp[1], &food, w, h);
-                // The same territory from snake 1's side must be the mirror image (counts: how often it is not).
-                let (back, bt1, bt0) = eng::territory(&bodies[1], hp[1], &bodies[0], hp[0], &food, w, h);
-                let mirror = |o: u8| match o { 1 => 2, 2 => 1, x => x };
-                if back.iter().map(|&o| mirror(o)).ne(owner.iter().copied()) || (bt0, bt1) != (ft0, ft1) {
-                    asym += 1;
+                records.push((state.turn, sample(state.turn, w, h, &bodies, &hp, &food, Some(scores), depth, teacher, &mut asym)));
+                if leaf > 0.0 {
+                    let count = leaf as u32 + (leaf_rng.unit() < leaf.fract()) as u32;
+                    for _ in 0..count {
+                        let Some(s) = leaf_line(&state, &sim_rng, &mut leaf_rng, w, h) else { continue };
+                        let lfood: Vec<(i32, i32)> = s.board.food.iter().map(|p| (p.x, p.y)).collect();
+                        let lbodies: Vec<Vec<(i32, i32)>> = s.board.snakes.iter().map(|x| x.body.iter().map(|p| (p.x, p.y)).collect()).collect();
+                        let lhp: Vec<i32> = s.board.snakes.iter().map(|x| x.health).collect();
+                        leaves.push((s.turn, sample(s.turn, w, h, &lbodies, &lhp, &lfood, None, depth, teacher, &mut asym)));
+                    }
                 }
-                records.push((state.turn, record(state.turn, w, h, &bodies, &hp, &food, scores, evals, teach, &owner, [ft0, ft1])));
             }
             simulate_turn(&mut state, &intents, &mut sim_rng, SimConfig::default());
         }
@@ -225,16 +275,23 @@ pub fn run(a: &[String]) {
             (true, true) if len(1) > len(0) => -1,
             _ => 0,
         };
-        for (turn, mut r) in records {
-            let left = (state.turn - turn).min(u16::MAX as u32) as u16;
-            r[4..6].copy_from_slice(&left.to_le_bytes());
-            r[6] = result as u8;
-            r[7] = capped as u8;
-            out.write_all(&r).unwrap();
-            n_pos += 1;
+        // The game's own records first, then its tree samples (train.py tells the games apart by the turn going back down, and the samples by flag bit 1).
+        for (is_leaf, list) in [(false, records), (true, leaves)] {
+            for (turn, mut r) in list {
+                let left = state.turn.saturating_sub(turn).min(u16::MAX as u32) as u16;
+                r[4..6].copy_from_slice(&left.to_le_bytes());
+                r[6] = result as u8;
+                r[7] = capped as u8 | (is_leaf as u8) << 1;
+                out.write_all(&r).unwrap();
+                if is_leaf {
+                    n_leaf += 1;
+                } else {
+                    n_pos += 1;
+                }
+            }
         }
         n_games += 1;
         out.flush().unwrap();
     }
-    eprintln!("gen {w}x{h}: {n_games} games, {n_pos} positions, {asym} with a territory that differs between the two snakes' views, {:.0} s", started.elapsed().as_secs_f64());
+    eprintln!("gen {w}x{h}: {n_games} games, {n_pos} positions (and {n_leaf} tree samples), {asym} with a territory that differs between the two snakes' views, {:.0} s", started.elapsed().as_secs_f64());
 }

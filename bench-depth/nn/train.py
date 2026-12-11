@@ -62,7 +62,9 @@ def parse_bands(text):
     return kind, int(t)
 
 
-def load(paths, w, h, max_pos):
+def load(paths, w, h, max_pos, tree_only=False):
+    """All the positions of the files and the number of the game each belongs to. A game's own records come first (the turn goes up), then its tree
+    samples (flag bit 1; see datagen.rs), which belong to the same game. With `tree_only`, a file that has tree samples gives only those."""
     n = w * h
     dt = rec_dtype(n)
     assert dt.itemsize == HEADER + 2 * n
@@ -74,9 +76,13 @@ def load(paths, w, h, max_pos):
             raw = raw[: len(raw) - len(raw) % dt.itemsize]
         a = np.frombuffer(raw, dtype=dt)
         turn = a["turn"].astype(np.int64)
-        new = np.concatenate([[True], turn[1:] <= turn[:-1]])
-        game.append(base + np.cumsum(new))
+        leaf = (a["flags"] & 2) != 0
+        new = np.concatenate([[True], ~leaf[1:] & (leaf[:-1] | (turn[1:] <= turn[:-1]))])
+        gid = base + np.cumsum(new)
         base += int(new.sum()) + 1
+        if tree_only and leaf.any():
+            a, gid = a[leaf], gid[leaf]
+        game.append(gid)
         parts.append(a)
         total += len(a)
         if max_pos and total >= max_pos:
@@ -290,6 +296,8 @@ def main():
                          "same game (about 12 turns each) instead of from this position; a game that ends first uses its result there (0 = off)")
     ap.add_argument("--td-steps", type=int, default=1, help="how many samples ahead --td looks")
     ap.add_argument("--max-pos", type=int, default=0, help="use at most this many positions (0 = all)")
+    ap.add_argument("--tree-only", action="store_true",
+                    help="from a data file that holds tree samples (`gen --leaf`), use only the tree samples, not the game's own positions (files without any are used whole)")
     ap.add_argument("--val-every", type=int, default=25, help="every this many games, one goes to validation")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--bands", default="",
@@ -305,10 +313,17 @@ def main():
     if not paths:
         sys.exit(f"no pos_{a_.board}_*.bin(.gz) files under {a_.data}")
     t0 = time.time()
-    a, game = load(paths, w, h, a_.max_pos)
+    a, game = load(paths, w, h, a_.max_pos, a_.tree_only)
+    leaf = (a["flags"] & 2) != 0
     print(f"{len(a)} positions from {len(paths)} files, {len(np.unique(game))} games, loaded in {time.time() - t0:.0f} s; device {dev}")
+    if leaf.any():
+        print(f"{int(leaf.sum())} of the positions are tree samples: labelled by the teacher alone, never used for validation")
+        assert a_.td == 0, "--td does not work with tree samples"
     is_val = (game % a_.val_every) == 0
-    tr_idx, va_idx = np.flatnonzero(~is_val), np.flatnonzero(is_val)
+    tr_idx, va_idx = np.flatnonzero(~is_val), np.flatnonzero(is_val & ~leaf)
+    tr_main = tr_idx[~leaf[tr_idx]]
+    assert len(tr_main) > 0 and len(va_idx) > 0, "no game positions to fit the scales on and to validate with"
+    leaf_t = torch.as_tensor(leaf, device=dev)
     cells = torch.as_tensor(a["cells"].view(np.int16), device=dev)
     allf = view(a, np.arange(len(a)), dev)
     bands = parse_bands(a_.bands)
@@ -337,7 +352,7 @@ def main():
         return x, sc, z, ev, sd, te, f["left"].float()
 
     # Scales that turn each score into a logit, fitted on a sample of the training positions (both points of view).
-    probe = tr_idx[np.random.permutation(len(tr_idx))[:200_000]]
+    probe = tr_main[np.random.permutation(len(tr_main))[:200_000]]
     pr = np.concatenate([probe, probe])
     pp = torch.as_tensor(np.concatenate([np.zeros(len(probe)), np.ones(len(probe))]), device=dev).long()
     parts = [batch(pr[s: s + 20000], pp[s: s + 20000], 0)[2:6] for s in range(0, len(pr), 20000)]    # in chunks: the inputs of 400k positions would not fit in memory
@@ -347,7 +362,7 @@ def main():
 
     edges = []
     if a_.buckets > 1:
-        total = (a["len0"][tr_idx].astype(np.int64) + a["len1"][tr_idx]).astype(np.float64)
+        total = (a["len0"][tr_main].astype(np.int64) + a["len1"][tr_main]).astype(np.float64)
         edges = sorted(set(int(v) for v in np.quantile(total, [k / a_.buckets for k in range(1, a_.buckets)]).round()))
         edges = [e for e in edges if e > total.min()]
         print(f"--buckets {a_.buckets}: total snake length cut at {edges}")
@@ -410,7 +425,8 @@ def main():
                 jt = torch.as_tensor(jdx, device=dev)
                 te2 = torch.where(p == 0, allf["t0"][jt], allf["t1"][jt]).float()
                 teach = (1 - a_.td) * teach + a_.td * torch.where(ok, torch.sigmoid(a_teach * te2.clamp(-1e6, 1e6)), z)
-            target = a_.lam * z + (1 - a_.lam) * teach
+            lam = a_.lam * (1.0 - leaf_t[torch.as_tensor(idx, device=dev)].float())      # a tree sample has no result of its own: the teacher alone
+            target = lam * z + (1 - lam) * teach
             logit = a_eval * ev.clamp(-1e6, 1e6) + net(x, sc)
             loss = bce(logit, target)
             opt.zero_grad(set_to_none=True)
