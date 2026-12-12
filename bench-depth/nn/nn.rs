@@ -18,12 +18,13 @@
 //! b1[h1], scalar_w[scalars][h1], w1[feature][h1], b2[h2], w2[h1][h2], w3[h2], b3.
 //!
 //! `SNN2` is the same header followed by u16 buckets (nb), u16 flags (bit 0: linear path; bit 15: sealed split; bit 14: territory bands, with
-//! bit 13 set for the `dist` rule and clear for `margin`; the rest: contact distance, 0 = none) and the u16 edges (nb / m - 1 of them, m = 2 for a
-//! contact distance and 2 more for the sealed split), then with bands an i16 limit T (see `Bands`), and then
+//! bit 13 set for the `dist` rule and clear for `margin`; bit 12: lead split; the rest: contact distance, 0 = none) and the u16 edges (nb / m - 1 of
+//! them, m = 2 for a contact distance, 4 with the lead split, and 2 more for the sealed split), then with bands an i16 limit T (see `Bands`), and then
 //! b1[h1], scalar_w[scalars][h1], w1[feature][h1 + lw], (linear only: lin_s[scalars][nb]), b2[nb][h2], w2[nb][h1][h2], w3[nb][h2], b3[nb]
 //! with lw = nb when linear (the extra columns of w1 are the linear path: one per bucket, rounded with the same scale) and 0 otherwise.
 //! The bucket of a position is the number of edges that the total length of the two snakes is at or above; with a contact distance it is twice
-//! that, plus one when the heads are at most that many steps apart; with the sealed split, twice that again, plus one when the two snakes are in
+//! that, plus one when the heads are at most that many steps apart (with the lead split: four times that, plus 0 when the heads are not that close,
+//! else 1, 2 or 3 as the snake is shorter than, as long as, or longer than the other); with the sealed split, twice that again, plus one when the two snakes are in
 //! separate rooms (see `sealed`). Only that bucket's upper layers (and linear column) are used. `SNN1` is nb = 1 without the linear path.
 use std::{cell::Cell, mem::MaybeUninit, sync::OnceLock};
 
@@ -70,6 +71,8 @@ struct Net {
     contact: i32,
     /// Every bucket is split again by whether the two snakes are in separate rooms.
     sealed: bool,
+    /// With a contact distance: four buckets per phase, the close-heads ones by who is longer.
+    lead: bool,
     lw: usize,
     /// Territory bands, if the net has them.
     bands: Option<Bands>,
@@ -157,13 +160,14 @@ fn parse(bytes: &[u8]) -> Net {
         next += 2;
     }
     let inputs = next * w * h;
-    let (mut nb, mut linear, mut contact, mut sealed, mut edges, mut at, mut band_limit) = (1, false, 0, false, vec![], 20, 0);
+    let (mut nb, mut linear, mut contact, mut sealed, mut lead, mut edges, mut at, mut band_limit) = (1, false, 0, false, false, vec![], 20, 0);
     if new {
         nb = u16_at(20);
         linear = flags & 1 != 0;
         sealed = flags & 0x8000 != 0;
-        contact = ((flags & 0x1FFF) >> 1) as i32;
-        let n_edges = nb / ((if contact > 0 { 2 } else { 1 }) * (if sealed { 2 } else { 1 })) - 1;
+        lead = flags & 0x1000 != 0;
+        contact = ((flags & 0x0FFF) >> 1) as i32;
+        let n_edges = nb / ((if contact > 0 { if lead { 4 } else { 2 } } else { 1 }) * (if sealed { 2 } else { 1 })) - 1;
         edges = (0..n_edges).map(|i| u16_at(24 + 2 * i) as i32).collect();
         at = 24 + 2 * n_edges;
         if flags & 0x4000 != 0 {
@@ -196,7 +200,7 @@ fn parse(bytes: &[u8]) -> Net {
     let w3 = take(nb * h2);
     let b3 = take(nb);
     assert_eq!(at, bytes.len(), "net file has the wrong size");
-    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, nb, edges, contact, sealed, lw, bands, lin_s, rank, eval_per_logit, b1, scalar_w, w1, w1_scale, tile_base, tile_groups, w2, b2, w3, b3 }
+    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, nb, edges, contact, sealed, lead, lw, bands, lin_s, rank, eval_per_logit, b1, scalar_w, w1, w1_scale, tile_base, tile_groups, w2, b2, w3, b3 }
 }
 
 /// Appends the territory tiles to the first layer's rows. A territory plane (mine, theirs) is looked at 4 cells at a time: for every group of 4
@@ -531,7 +535,12 @@ impl Net {
         let mut bk = self.edges.iter().filter(|&&e| total >= e).count();
         if self.contact > 0 {
             let (a, b) = (me.body.head(), enemy.body.head());
-            bk = bk * 2 + (((a.x - b.x).abs() + (a.y - b.y).abs()) <= self.contact) as usize;
+            let close = (((a.x - b.x).abs() + (a.y - b.y).abs()) <= self.contact) as usize;
+            bk = if self.lead {
+                bk * 4 + close * (2 + (me.body.len() > enemy.body.len()) as usize - (me.body.len() < enemy.body.len()) as usize)
+            } else {
+                bk * 2 + close
+            };
         }
         if self.sealed {
             bk = bk * 2 + self.sealed_now(grid, me, enemy, &blocked) as usize;

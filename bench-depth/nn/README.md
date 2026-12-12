@@ -17,6 +17,11 @@ the cost is the same), and `--linear` adds a direct linear path from the cells a
 steps apart, so close fights and far-apart positions get their own upper layers. (The search's own contact distance is 2.) The self-test now draws its
 64 positions from all over the validation games instead of from the first ones.
 
+`--lead` (needs `--contact`, not with `--sealed`) splits the close-heads buckets again by whether this snake is shorter than, as long as, or longer than the other:
+four buckets per phase (heads not close, close and shorter, close and equal, close and longer) instead of two, 16 with `--buckets 4`. In a head-on clash the longer
+snake survives and equal lengths kill both, so this is where length decides the position; nothing changes per move. It is bit 12 of the `SNN2` flags, so older
+files still load.
+
 `--sealed` doubles the buckets again: every bucket is also split by whether the two snakes are already in separate rooms (no cell that a head can
 step into next turn is reachable from the other head; a segment that frees its cell this turn does not close it). The engine finds this out with a
 flood fill over the free cells that stops as soon as the rooms meet, which is the usual case, so the cost is small but not zero. The flag is bit 15 of the
