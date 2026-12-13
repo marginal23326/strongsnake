@@ -203,9 +203,9 @@ class Net(nn.Module):
     layer stacks do by piece count. With `linear` the output also gets a plain sum of per-cell weights and per-number weights (one set per bucket),
     which lets the net say simple additive things without squeezing them through the h1 units (Stockfish's PSQT skip)."""
 
-    def __init__(self, nin, h1, h2, n_scalars=N_SCALARS, edges=(), linear=False, contact=0, sealed=False, lead=False):
+    def __init__(self, nin, h1, h2, n_scalars=N_SCALARS, edges=(), linear=False, contact=0, sealed=False, lead=False, drop=0.0, init_out=0.0):
         super().__init__()
-        self.ns, self.contact, self.sealed, self.lead = n_scalars, contact, sealed, lead
+        self.ns, self.contact, self.sealed, self.lead, self.drop = n_scalars, contact, sealed, lead, drop
         self.nb, self.h2, self.linear = (len(edges) + 1) * ((4 if lead else 2) if contact else 1) * (2 if sealed else 1), h2, linear
         self.register_buffer("edges", torch.tensor(list(edges), dtype=torch.float32))
         self.l1 = nn.Linear(nin, h1)
@@ -215,6 +215,8 @@ class Net(nn.Module):
         nn.init.constant_(self.l1.bias, 0.5)
         nn.init.zeros_(self.l3.weight)
         nn.init.zeros_(self.l3.bias)
+        if init_out > 0:                                    # --init-out: start from a small random correction instead of none
+            nn.init.normal_(self.l3.weight, 0.0, init_out)
         if linear:
             self.lin = nn.Linear(nin, self.nb, bias=False)
             self.lins = nn.Linear(n_scalars, self.nb, bias=False)
@@ -244,6 +246,8 @@ class Net(nn.Module):
         bk_all = self.bucket(sc) if (self.nb > 1 or self.linear) else None
         sc = sc[:, :self.ns]
         a1 = (self.l1(x) + self.ls(sc)).clamp(0, 1)
+        if self.drop > 0 and self.training:                 # --dropout: only while training (validation, the export and the engine see all units)
+            a1 = nn.functional.dropout(a1, self.drop, True)
         a2 = self.l2(a1).clamp(0, 1)
         if self.nb == 1 and not self.linear:
             return self.l3(a2).squeeze(-1)
@@ -302,6 +306,14 @@ def main():
                     help="share of the teacher part of the target that comes from the teacher score of the same snake --td-steps samples later in the "
                          "same game (about 12 turns each) instead of from this position; a game that ends first uses its result there (0 = off)")
     ap.add_argument("--td-steps", type=int, default=1, help="how many samples ahead --td looks")
+    ap.add_argument("--loss-exp", type=float, default=0.0,
+                    help="0 = cross-entropy (the default). P > 0: train on the mean of |p - q|^P instead, with p the net's win probability and q the target (Stockfish uses 2.43). "
+                         "Its steps are smaller where the net is sure, so the best --lr may differ. Validation always prints the cross-entropy against the result, so runs stay comparable")
+    ap.add_argument("--label-temp", type=float, default=1.0,
+                    help="multiplies the logit scale of the teacher's score before it becomes a target: above 1 the teacher's labels are sharper (closer to 0 or 1), below 1 softer")
+    ap.add_argument("--dropout", type=float, default=0.0, help="dropout on the first-layer units while training (0 = off)")
+    ap.add_argument("--init-out", type=float, default=0.0,
+                    help="0 = the output layer starts at zero, so training starts from the hand eval (the default). S > 0: its weights start random normal with this standard deviation")
     ap.add_argument("--max-pos", type=int, default=0, help="use at most this many positions (0 = all)")
     ap.add_argument("--tree-keep", type=float, default=1.0,
                     help="use only this random share of the tree samples (0.1 = a tenth): they are a share of the data that changes how the net is spent, so it has to be tuned")
@@ -388,7 +400,7 @@ def main():
         print(f"--lead: the close-heads buckets are split by this snake being shorter, as long or longer; {(len(edges) + 1) * 4} buckets")
     if a_.sealed:
         print(f"--sealed: every bucket is split by the snakes being in separate rooms or not; {(len(edges) + 1) * (2 if a_.contact else 1) * 2} buckets")
-    net = Net(nin, a_.hidden, a_.hidden2, n_scalars, edges, a_.linear, a_.contact, a_.sealed, a_.lead).to(dev)
+    net = Net(nin, a_.hidden, a_.hidden2, n_scalars, edges, a_.linear, a_.contact, a_.sealed, a_.lead, a_.dropout, a_.init_out).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=a_.lr)
     steps_per_epoch = max(1, (2 * len(tr_idx)) // a_.batch)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a_.lr, total_steps=a_.epochs * steps_per_epoch, pct_start=0.1)
@@ -424,6 +436,7 @@ def main():
         for key, v in res.items():
             print(f"| {key} | " + " | ".join(f"{x:.4f}" for x in v) + " |")
 
+    teach_scale = a_teach if a_.label_temp == 1.0 else a_teach * a_.label_temp
     report(validate(net), "validation before training (the net adds 0, so `net` = hand eval)")
     best, best_state = 1e9, None
     for epoch in range(a_.epochs):
@@ -434,18 +447,18 @@ def main():
             idx, p = tr_idx[sel // 2], torch.as_tensor(sel % 2, device=dev).long()
             flip = int(np.random.randint(8 if can_transpose else 4))
             x, sc, z, ev, sd, te, _ = batch(idx, p, flip)
-            teach = torch.sigmoid(a_teach * te.clamp(-1e6, 1e6))
+            teach = torch.sigmoid(teach_scale * te.clamp(-1e6, 1e6))
             if a_.td > 0:
                 # The teacher's verdict a few turns later says more about this position than the verdict now: it saw further and knows how the game went.
                 jdx = np.minimum(idx + a_.td_steps, len(a) - 1)
                 ok = torch.as_tensor((idx + a_.td_steps < len(a)) & (game[jdx] == game[idx]), device=dev)
                 jt = torch.as_tensor(jdx, device=dev)
                 te2 = torch.where(p == 0, allf["t0"][jt], allf["t1"][jt]).float()
-                teach = (1 - a_.td) * teach + a_.td * torch.where(ok, torch.sigmoid(a_teach * te2.clamp(-1e6, 1e6)), z)
+                teach = (1 - a_.td) * teach + a_.td * torch.where(ok, torch.sigmoid(teach_scale * te2.clamp(-1e6, 1e6)), z)
             lam = a_.lam * (1.0 - leaf_t[torch.as_tensor(idx, device=dev)].float())      # a tree sample has no result of its own: the teacher alone
             target = lam * z + (1 - lam) * teach
             logit = a_eval * ev.clamp(-1e6, 1e6) + net(x, sc)
-            loss = bce(logit, target)
+            loss = bce(logit, target) if a_.loss_exp <= 0 else (torch.sigmoid(logit) - target).abs().pow(a_.loss_exp).mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
