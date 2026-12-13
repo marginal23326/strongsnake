@@ -296,7 +296,7 @@ def main():
     ap.add_argument("--linear", action="store_true", help="add a direct linear path from the cells and the dense numbers to the output")
     ap.add_argument("--epochs", type=int, default=6)
     ap.add_argument("--batch", type=int, default=16384)
-    ap.add_argument("--lr", type=float, default=2e-3)
+    ap.add_argument("--lr", type=float, default=1e-3, help="peak learning rate of the one-cycle schedule (1e-3 won over 2e-3 by 6 Elo on two seeds; 5e-4 and 4e-3 lost)")
     ap.add_argument("--lam", type=float, default=0.2, help="weight of the game result against the teacher score in the target (0.2 won: 0.5 lost 17 Elo, 0.8 lost 33, 0.0 lost 8)")
     ap.add_argument("--td", type=float, default=0.0,
                     help="share of the teacher part of the target that comes from the teacher score of the same snake --td-steps samples later in the "
