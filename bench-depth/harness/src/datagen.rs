@@ -1,4 +1,4 @@
-//! Training-data generator for a learned evaluation: `harness gen <seed0> <games> <w> <h> <max_turns> <depth> <teacher> <every> <explore_pct> <leaf> <max_secs> <out>`.
+//! Training-data generator for a learned evaluation: `harness gen <seed0> <games> <w> <h> <max_turns> <depth> <teacher> <every> <explore_pct> <leaf> <max_secs> <out> [<leaf_dev>]`.
 //!
 //! Plays self-play games with the `base` build (both snakes at `depth`) and writes sampled positions, with how the game ended, to
 //! the binary file `out` (appended; one game at a time, so a killed worker leaves whole games). It changes nothing about how the
@@ -11,6 +11,10 @@
 //! them. They are written after the game's own records, with flag bit 1 set; their `left` and result are those of the game they started from and
 //! mean nothing for them, so train.py takes only the teacher's score as their label. The game itself is played, and its own records written,
 //! exactly as with `leaf` 0 (the tree samples use random numbers of their own).
+//!
+//! `leaf_dev` (optional, default 0) > 0 changes how the tree samples are reached: both snakes play their search's move (at `depth`), except that one
+//! move of one snake, chosen at random, is a random safe move, and every other move is one with a chance of `leaf_dev` percent. The lines then look
+//! like what a search's leaves look like (good play with a few mistakes) rather than random play. 0 keeps the random lines above.
 //!
 //! A position is sampled every `every` turns (random phase per game, from turn 8 on). One record per position, both snakes in it:
 //!
@@ -121,16 +125,35 @@ fn safe_moves(bodies: &[Vec<(i32, i32)>], i: usize, w: i32, h: i32) -> Vec<Direc
 }
 
 /// The position `state` after a random line of play (both snakes moving at random among the moves that do not die at once); None when a snake dies on the way.
-fn leaf_line(state: &snake_domain::GameState, sim_rng: &snake_domain::LcgRng, rng: &mut Xorshift, w: i32, h: i32) -> Option<snake_domain::GameState> {
+///
+/// With `searched` = Some((depth, chance)) the snakes play searched moves instead, with deviations (see the module comment).
+fn leaf_line(
+    state: &snake_domain::GameState, sim_rng: &snake_domain::LcgRng, rng: &mut Xorshift, w: i32, h: i32, searched: Option<(usize, f64)>,
+) -> Option<snake_domain::GameState> {
     let mut s = state.clone();
     let mut lrng = sim_rng.clone();
     let turns = LEAF_TURNS.0 + rng.next() % (LEAF_TURNS.1 - LEAF_TURNS.0 + 1);
-    for _ in 0..turns {
+    // The one move that is always random in a searched line, so that the line leaves the game's own.
+    // (Drawn only for a searched line, so that random lines use the random numbers they always did.)
+    let forced = if searched.is_some() { (rng.next() % turns, (rng.next() % 2) as usize) } else { (u64::MAX, 0) };
+    for step in 0..turns {
         let bodies: Vec<Vec<(i32, i32)>> = s.board.snakes.iter().map(|x| x.body.iter().map(|p| (p.x, p.y)).collect()).collect();
+        let food: Vec<(i32, i32)> = s.board.food.iter().map(|p| (p.x, p.y)).collect();
+        let hp: Vec<i32> = s.board.snakes.iter().map(|x| x.health).collect();
         let mut intents = [Direction::Up; 2];
         for i in 0..2 {
             let safe = safe_moves(&bodies, i, w, h);
-            intents[i] = if safe.is_empty() { Direction::ALL[(rng.next() % 4) as usize] } else { safe[(rng.next() % safe.len() as u64) as usize] };
+            let random = match searched {
+                None => true,
+                Some((_, chance)) => (step, i) == forced || rng.unit() < chance,
+            };
+            intents[i] = if let (false, Some((depth, _))) = (random, searched) {
+                eng::decide(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], &food, w, h, depth).0
+            } else if safe.is_empty() {
+                Direction::ALL[(rng.next() % 4) as usize]
+            } else {
+                safe[(rng.next() % safe.len() as u64) as usize]
+            };
         }
         simulate_turn(&mut s, &intents, &mut lrng, SimConfig::default());
         if s.board.snakes.iter().filter(|x| x.alive && !x.body.is_empty()).count() != 2 {
@@ -203,8 +226,8 @@ fn record(
 }
 
 pub fn run(a: &[String]) {
-    if a.len() != 14 {
-        eprintln!("usage: harness gen <seed0> <games> <w> <h> <max_turns> <depth> <teacher> <every> <explore_pct> <leaf> <max_secs> <out>");
+    if a.len() != 14 && a.len() != 15 {
+        eprintln!("usage: harness gen <seed0> <games> <w> <h> <max_turns> <depth> <teacher> <every> <explore_pct> <leaf> <max_secs> <out> [<leaf_dev>]");
         std::process::exit(2);
     }
     let seed0: u32 = a[2].parse().unwrap();
@@ -217,6 +240,8 @@ pub fn run(a: &[String]) {
     let explore: f64 = a[10].parse::<f64>().unwrap() / 100.0;
     let leaf: f64 = a[11].parse::<f64>().unwrap().max(0.0);
     let max_secs: f64 = a[12].parse().unwrap();
+    let leaf_dev: f64 = a.get(14).map_or(0.0, |v| v.parse::<f64>().unwrap().max(0.0) / 100.0);
+    let searched = (leaf_dev > 0.0).then_some((depth, leaf_dev));
     let mut out = std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(&a[13]).expect("cannot open out"));
     base::warm(w, h, depth.max(teacher));
 
@@ -255,7 +280,7 @@ pub fn run(a: &[String]) {
                 if leaf > 0.0 {
                     let count = leaf as u32 + (leaf_rng.unit() < leaf.fract()) as u32;
                     for _ in 0..count {
-                        let Some(s) = leaf_line(&state, &sim_rng, &mut leaf_rng, w, h) else { continue };
+                        let Some(s) = leaf_line(&state, &sim_rng, &mut leaf_rng, w, h, searched) else { continue };
                         let lfood: Vec<(i32, i32)> = s.board.food.iter().map(|p| (p.x, p.y)).collect();
                         let lbodies: Vec<Vec<(i32, i32)>> = s.board.snakes.iter().map(|x| x.body.iter().map(|p| (p.x, p.y)).collect()).collect();
                         let lhp: Vec<i32> = s.board.snakes.iter().map(|x| x.health).collect();
