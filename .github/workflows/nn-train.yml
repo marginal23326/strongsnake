@@ -58,7 +58,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           for id in ${{ inputs.data_run }}; do
-            gh run download "$id" -R "${{ github.repository }}" -p "data-*" -D "nn_data/$id"
+            ok=0
+            for try in 1 2 3; do   # a transient network error must not kill a long training run
+              if gh run download "$id" -R "${{ github.repository }}" -p "data-*" -D "nn_data/$id"; then ok=1; break; fi
+              sleep 30
+            done
+            [ "$ok" = 1 ]
           done
       - name: Train
         working-directory: bench-depth
@@ -73,8 +78,31 @@ jobs:
           cp weights/nn_${{ matrix.board }}.* nn/weights/
           CAND=nn BASE=none bash prepare.sh
           cd cand && cargo test --release -p snake-ai-cand nn
+      # Uploads fail now and then on a transient network error (e.g. DNS: EAI_AGAIN), which would lose this worker's results: try up to three times.
       - uses: actions/upload-artifact@v7
+        id: up1
         if: ${{ !cancelled() }}   # also when the check above fails, so the net can be looked at
+        continue-on-error: true
         with:
           name: weights-${{ inputs.tag && format('{0}-', inputs.tag) || '' }}${{ matrix.board }}
           path: bench-depth/weights
+      - name: Wait before upload retry
+        if: ${{ !cancelled() && steps.up1.outcome == 'failure' }}
+        run: sleep 30
+      - uses: actions/upload-artifact@v7
+        id: up2
+        if: ${{ !cancelled() && steps.up1.outcome == 'failure' }}
+        continue-on-error: true
+        with:
+          name: weights-${{ inputs.tag && format('{0}-', inputs.tag) || '' }}${{ matrix.board }}
+          path: bench-depth/weights
+          overwrite: true
+      - name: Wait before last upload retry
+        if: ${{ !cancelled() && steps.up2.outcome == 'failure' }}
+        run: sleep 120
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.up2.outcome == 'failure' }}
+        with:
+          name: weights-${{ inputs.tag && format('{0}-', inputs.tag) || '' }}${{ matrix.board }}
+          path: bench-depth/weights
+          overwrite: true
