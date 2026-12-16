@@ -301,7 +301,7 @@ def main():
     ap.add_argument("--epochs", type=int, default=6)
     ap.add_argument("--batch", type=int, default=16384)
     ap.add_argument("--lr", type=float, default=1e-3, help="peak learning rate of the one-cycle schedule (1e-3 won over 2e-3 by 6 Elo on two seeds; 5e-4 and 4e-3 lost)")
-    ap.add_argument("--lam", type=float, default=0.2, help="weight of the game result against the teacher score in the target (0.2 won: 0.5 lost 17 Elo, 0.8 lost 33, 0.0 lost 8)")
+    ap.add_argument("--lam", type=float, default=0.1, help="weight of the game result against the teacher score in the target (with --label-temp 0.5: 0.1 won; 0.05 about equal, 0.0 lost 5, 0.2 lost 14, 0.35 lost 31)")
     ap.add_argument("--td", type=float, default=0.0,
                     help="share of the teacher part of the target that comes from the teacher score of the same snake --td-steps samples later in the "
                          "same game (about 12 turns each) instead of from this position; a game that ends first uses its result there (0 = off)")
@@ -309,14 +309,14 @@ def main():
     ap.add_argument("--loss-exp", type=float, default=0.0,
                     help="0 = cross-entropy (the default). P > 0: train on the mean of |p - q|^P instead, with p the net's win probability and q the target (Stockfish uses 2.43). "
                          "Its steps are smaller where the net is sure, so the best --lr may differ. Validation always prints the cross-entropy against the result, so runs stay comparable")
-    ap.add_argument("--label-temp", type=float, default=1.0,
-                    help="multiplies the logit scale of the teacher's score before it becomes a target: above 1 the teacher's labels are sharper (closer to 0 or 1), below 1 softer")
+    ap.add_argument("--label-temp", type=float, default=0.5,
+                    help="multiplies the logit scale of the teacher's score before it becomes a target: above 1 the teacher's labels are sharper (closer to 0 or 1), below 1 softer (0.5 won: 1.5 lost 41 Elo, 0.8 won 20, 0.65 won 27, 0.4 won 26, 0.3 won 5)")
     ap.add_argument("--dropout", type=float, default=0.0, help="dropout on the first-layer units while training (0 = off)")
     ap.add_argument("--init-out", type=float, default=0.0,
                     help="0 = the output layer starts at zero, so training starts from the hand eval (the default). S > 0: its weights start random normal with this standard deviation")
     ap.add_argument("--max-pos", type=int, default=0, help="use at most this many positions (0 = all)")
-    ap.add_argument("--tree-keep", type=float, default=1.0,
-                    help="use only this random share of the tree samples (0.1 = a tenth): they are a share of the data that changes how the net is spent, so it has to be tuned")
+    ap.add_argument("--tree-keep", type=float, default=0.5,
+                    help="use only this random share of the tree samples (0.1 = a tenth): they are a share of the data that changes how the net is spent, so it has to be tuned (0.5 won; 0.25 and 1.0 about equal; no effect on data without tree samples)")
     ap.add_argument("--tree-only", action="store_true",
                     help="from a data file that holds tree samples (`gen --leaf`), use only the tree samples, not the game's own positions (files without any are used whole)")
     ap.add_argument("--val-every", type=int, default=25, help="every this many games, one goes to validation")
