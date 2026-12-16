@@ -12,6 +12,8 @@
 #                it is in the engine): no_cramp removes it, cramp_scale_<P> sets its weight to P percent, cramp_c_<C> its threshold to C/10
 #   vor_time_<N> the Voronoi expansion frees body segments for the first N turns only (the engine uses 16)
 #   qext_<N>     at most N quiescence extensions per line instead of the engine's value (no extension at all was clearly worse)
+#   cext_<N>     at most N contact extensions per line instead of the engine's 1 (0 = the contact extension off; the long-snake one stays)
+#   cdist_<N>    the contact extension fires for heads within N steps instead of 2 (the distance is always even; only even N differ)
 #   dense_min_<N>  the quiescence extension runs when both snakes are at least N long (the engine: 16)
 #   scale_<weight>_<pct>  one default weight of AiConfig at <pct>% of its value (bench-depth/weight_variants.py): weights are
 #                length, eat, urg (eat_urgency), terr, fint, fthr, fexp (food curve); e.g. scale_terr_140. Same depth, same cost.
@@ -85,6 +87,8 @@ apply_variant() { # dir variant
       rm -rf "${d:?}/crates/snake-domain" "${d:?}/crates/snake-ai"
       git -C .. archive "${2#rev_}" crates/snake-domain crates/snake-ai | tar -x -m -C "$d" ;; # -m: fresh mtimes, git archive stamps the commit time and cargo would reuse a stale build
     qext_*) swap_const "$search" QUIESCENCE_MAX_EXTENSIONS "${2#qext_}" ;;
+    cext_*) swap_const "$search" CONTACT_MAX_EXTENSIONS "${2#cext_}" ;;
+    cdist_*) swap "$search" "const CONTACT_DISTANCE: i32 = 2;" "const CONTACT_DISTANCE: i32 = ${2#cdist_};" ;;
     vor_time_*) swap_const "$d/crates/snake-ai/src/voronoi.rs" RELEASE_TURNS "${2#vor_time_}" ;;
     dense_min_*) swap_const "$d/crates/snake-ai/src/heuristics.rs" DENSE_MIN_LEN "${2#dense_min_}" ;;
     scale_*) # scale_<weight>_<percent>, e.g. scale_terr_70: that default weight at 70% of its value
