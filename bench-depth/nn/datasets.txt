@@ -1,0 +1,21 @@
+# Names for nn-data runs, for the `data` input of the nn-exp workflow (and `python3 nn/resolve_data.py`). One line per name:
+#   name = run id(s) or other names, separated by spaces
+# A name that is not here is looked up among the nn-data runs: a run started with `-f name=<name>` is found by its title ("data <name> | ...").
+# Add a line here for older runs that have no name (find the id with `gh run list -w nn-data.yml`).
+
+# The first net's games (depth 4, teacher 6, played by the plain `nn` engine): 20 and 90 minutes.
+mix = 47451697249 47592557884
+# Searched-move tree samples (leaf 1, leaf_dev 15), played by the plain `nn` engine, 60 minutes.
+lf15 = 49265382140
+# The same with leaf_dev 5 and 35 (d5 is the lower id: it was started first, which is the order it was asked for in).
+d5 = 49790698158
+d35 = 49790706844
+# Games played by the net t5lfl1 (leaf 1, leaf_dev 15, teacher 6).
+it = 49887355016
+# The same with a teacher of depth 8, played by the plain `nn` engine.
+T8 = 49887344911
+
+# Combinations used so far.
+t5lf_data = mix lf15
+t5itall_data = mix lf15 it
+t5big_data = mix lf15 it d5 d35

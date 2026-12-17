@@ -2,10 +2,14 @@
 # `engine` (none = the engine as it is) and write sampled positions with the game result (layout: bench-depth/harness/src/datagen.rs).
 # Download with: gh run download <id> -R <repo> -p "data-*" -D nn_data      then train with bench-depth/nn/train.py.
 name: nn-data
+run-name: data ${{ inputs.name || 'unnamed' }} | engine=${{ inputs.engine }} depth=${{ inputs.depth }} teacher=${{ inputs.teacher }} leaf=${{ inputs.leaf }}/${{ inputs.leaf_dev }} ${{ inputs.minutes }}min
 
 on:
   workflow_dispatch:
     inputs:
+      name:
+        description: "A short name for this data (letters, digits and _): nn-exp and train.py's data lists can use it instead of the run id; it also shows in the run list"
+        default: ""
       depth:
         description: "Search depth of both snakes (their score is also recorded)"
         default: "4"

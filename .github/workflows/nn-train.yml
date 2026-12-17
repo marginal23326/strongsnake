@@ -2,6 +2,7 @@
 # Download the result with: gh run download <id> -R <repo> -p "weights-*" -D w   then copy w/*/nn_* to bench-depth/nn/weights/ (or to a
 # subfolder <tag>/ to keep several side by side), commit, and use the variants `nn` / `nn_<P>` / `nn@<tag>` in bench-depth.
 name: nn-train
+run-name: train ${{ inputs.tag }} | data ${{ inputs.data_run }} | ${{ inputs.extra_args }}
 
 on:
   workflow_dispatch:
@@ -35,6 +36,39 @@ on:
         default: "0"
       extra_args:
         description: "More train.py options, as typed on a command line (see its --help)"
+        default: ""
+
+  workflow_call:   # used by nn-exp; the inputs and their defaults are the same as above
+    inputs:
+      data_run:
+        type: string
+        required: true
+      tag:
+        type: string
+        default: ""
+      boards:
+        type: string
+        default: '["11x11","16x9"]'
+      hidden:
+        type: string
+        default: "64"
+      groups:
+        type: string
+        default: "15"
+      features:
+        type: string
+        default: "1"
+      epochs:
+        type: string
+        default: "6"
+      lam:
+        type: string
+        default: "0.1"
+      max_pos:
+        type: string
+        default: "0"
+      extra_args:
+        type: string
         default: ""
 
 permissions:

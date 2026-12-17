@@ -6,6 +6,26 @@
    gives train.py's output on the test positions.
 3. Commit the files to `bench-depth/nn/weights/`, then bench the variants `nn` and `nn_<P>` (P percent of the correction) with `bench-depth`.
 
+## One command per experiment (the `nn-exp` workflow)
+
+`nn-exp` chains the steps above: it trains a net on named data, benches it, and prints a short result, without anything being committed or any run id copied
+around. It only calls the `nn-train` and `bench-depth` workflows (same steps, same defaults), so results are the same as doing it by hand.
+
+```
+gh workflow run nn-exp.yml -R OWNER/REPO -f name=t5x -f data="mix lf15 it" -f train_args="--label-temp 0.4" -f base=nn@t5itall
+```
+
+- `name`: letters, digits and `_`. The nets are saved as `weights-<name>-<board>` and benched as the variant `nn@<name>`.
+- `data`: names from `datasets.txt` (one line per name, ids on the right side), or the name given to an `nn-data` run (`gh workflow run nn-data.yml -f name=lf15 ...`;
+  the run is then titled `data lf15 | ...` and found by that), or plain run ids. `resolve_data.py` does the lookup and the log shows which run ids a name became.
+- `train_args`: extra `train.py` options; everything else is `train.py`'s defaults. `hidden`, `epochs`, `lam`, `max_pos` have their own boxes.
+- `base`: a committed net (`nn@t5itall`) or `none`. `cand` defaults to `nn@{name}`; write `nn@{name}+qext_3` to add a search variant. `depth`, `depth_cand`,
+  `minutes` are the bench's (defaults 4, empty, 30).
+- The result is the last job's summary (`digest.py`): what was trained on which run ids, then the Elo rows. The full bench summary (with how games ended) is
+  in the `bench` job's summary. Run titles in the Actions list say what each run is (`exp <name> | data ... | options | vs <base>`).
+- To keep a net that won, the digest prints a PowerShell command that copies its files into `bench-depth/nn/weights/<name>/`; commit them, then
+  `nn@<name>` also works in any other bench. A bench can also use an uncommitted net directly: `bench-depth` has the inputs `weights_tag` and `weights_run`.
+
 `nn.rs` is the engine side (copied into the engine by `nn_variants.py`); its features must stay in step with `build` in `train.py`.
 
 Net shape options (off by default; pass them through the `extra_args` box of the `nn-train` workflow): `--buckets B` gives each of B game phases its own
