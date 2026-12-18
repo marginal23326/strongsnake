@@ -13,6 +13,8 @@
 //! cells, are summed 4 cells per row through tiles built at load time (`with_tiles`); the sums are wrapping integer sums, so they do not
 //! depend on the order or the grouping, and the result is the same as adding the cells one by one. The float parts keep their order of operations
 //! (one unit at a time, the dense numbers, then the sparse part, then the units in order), so a change here must not change any output bit.
+//! The weight tables sit on cache lines (`Aligned`), and the cells that hold a snake are only collected when a net uses them (the sealed split, the 16 dense numbers).
+//! `cargo test --release -p snake-ai nn::tests::bench_forward -- --ignored --nocapture` (in bench-depth/base after prepare.sh) times the net alone and prints a hash of its output bits.
 //!
 //! File layout (little endian): magic `SNN1`, u16 w, h, hidden1, hidden2, groups, scalars (12 or 16), f32 eval_per_logit; then f32 arrays
 //! b1[h1], scalar_w[scalars][h1], w1[feature][h1], b2[h2], w2[h1][h2], w3[h2], b3.
@@ -47,6 +49,22 @@ const UNIT_SCALE: f32 = 65_300.0;
 const BODY_EDGES: [i32; 5] = [2, 3, 5, 8, 13];
 /// Planes belonging to each group bit: 1 heads, 2 bodies, 4 food, 8 territory.
 const GROUP_PLANES: [(u16, &[usize]); 4] = [(1, &[0, 1]), (2, &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]), (4, &[14]), (8, &[15, 16])];
+/// `BODY_EDGES.iter().filter(|&&e| e <= ttl).count()` for ttl 0..=13 (more than 13 is the same as 13).
+const TTL_BUCKET: [u8; 14] = {
+    let mut t = [0u8; 14];
+    let mut ttl = 0;
+    while ttl < 14 {
+        let mut e = 0;
+        while e < BODY_EDGES.len() {
+            if BODY_EDGES[e] <= ttl as i32 {
+                t[ttl] += 1;
+            }
+            e += 1;
+        }
+        ttl += 1;
+    }
+    t
+};
 const MAX_H1: usize = 512;
 const MAX_H2: usize = 64;
 const MAX_NB: usize = 16;
@@ -57,6 +75,32 @@ const MAX_FEATS: usize = 1280;
 const WEIGHTS: &[(i32, i32, &[u8])] = &[
     /*WEIGHTS*/
 ];
+
+/// A table whose first element is on a 64-byte cache line: a row of the first layer is 128 bytes, and from an arbitrary address it
+/// would touch three lines instead of two (and every vector load of it would be a split one).
+struct Aligned<T> {
+    data: Vec<T>,
+    off: usize,
+}
+
+impl<T: Copy + Default> Aligned<T> {
+    fn new(src: Vec<T>) -> Self {
+        let pad = 64 / std::mem::size_of::<T>();
+        let mut data = vec![T::default(); src.len() + pad];
+        let off = (data.as_ptr().align_offset(64)).min(pad);
+        data[off..off + src.len()].copy_from_slice(&src);
+        data.truncate(off + src.len());
+        Self { data, off }
+    }
+}
+
+impl<T> std::ops::Deref for Aligned<T> {
+    type Target = [T];
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
+        &self.data[self.off..]
+    }
+}
 
 struct Net {
     w: i32,
@@ -84,13 +128,13 @@ struct Net {
     b1: Vec<f32>,
     scalar_w: Vec<f32>,
     /// The first layer's weights, [feature][h1 + lw], rounded to i16: weight = value / w1_scale.
-    w1: Vec<i16>,
+    w1: Aligned<i16>,
     w1_scale: f32,
     /// Row of `w1` where the territory tiles start, and how many tiles (groups of 4 cells) a territory plane has (see `with_tiles`).
     tile_base: usize,
     tile_groups: usize,
     b2: Vec<f32>,
-    w2: Vec<f32>,
+    w2: Aligned<f32>,
     w3: Vec<f32>,
     b3: Vec<f32>,
 }
@@ -200,7 +244,7 @@ fn parse(bytes: &[u8]) -> Net {
     let w3 = take(nb * h2);
     let b3 = take(nb);
     assert_eq!(at, bytes.len(), "net file has the wrong size");
-    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, nb, edges, contact, sealed, lead, lw, bands, lin_s, rank, eval_per_logit, b1, scalar_w, w1, w1_scale, tile_base, tile_groups, w2, b2, w3, b3 }
+    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, nb, edges, contact, sealed, lead, lw, bands, lin_s, rank, eval_per_logit, b1, scalar_w, w1: Aligned::new(w1), w1_scale, tile_base, tile_groups, w2: Aligned::new(w2), b2, w3, b3 }
 }
 
 /// Appends the territory tiles to the first layer's rows. A territory plane (mine, theirs) is looked at 4 cells at a time: for every group of 4
@@ -408,29 +452,37 @@ impl Net {
         let cell_of = |p: snake_domain::Point| (p.y * self.w + p.x) as usize;
         add(0, cell_of(me.body.head()));
         add(1, cell_of(enemy.body.head()));
-        // Cells a head cannot step into next turn (a segment that frees its cell this turn is not one), and every cell that holds a snake.
+        // Cells a head cannot step into next turn (a segment that frees its cell this turn is not one), and every cell that holds a snake
+        // (only the sealed split and the 16 dense numbers use them).
+        let wide = self.n_scalars > N_SCALARS;
+        let track = self.sealed || wide;
         let mut blocked = BitBoard::<W, N>::empty();
         let mut occupied = BitBoard::<W, N>::empty();
-        for head in [me.body.head(), enemy.body.head()] {
-            blocked.set(cell_of(head));
-            occupied.set(cell_of(head));
+        if track {
+            for head in [me.body.head(), enemy.body.head()] {
+                blocked.set(cell_of(head));
+                occupied.set(cell_of(head));
+            }
         }
         // Bodies from the tail up, so where segments are stacked the one that frees the cell last is the one that counts.
         for (snake, base) in [(me, 2usize), (enemy, 8usize)] {
             let len = snake.body.len();
-            let mut seen = BitBoard::<W, N>::empty();
+            let mut prev = usize::MAX;
             for k in (1..len).rev() {
                 let cell = cell_of(snake.body.get(k));
-                if seen.get(cell) {
+                // Stacked segments are next to each other, so the one before is the only one to look at.
+                if cell == prev {
                     continue;
                 }
-                seen.set(cell);
+                prev = cell;
                 let ttl = (len - k) as i32;
-                occupied.set(cell);
-                if ttl > 1 {
-                    blocked.set(cell);
+                if track {
+                    occupied.set(cell);
+                    if ttl > 1 {
+                        blocked.set(cell);
+                    }
                 }
-                let bucket = BODY_EDGES.iter().filter(|&&e| e <= ttl).count();
+                let bucket = TTL_BUCKET[ttl.min(13) as usize] as usize;
                 add(base + bucket, cell);
             }
         }
@@ -476,7 +528,6 @@ impl Net {
             init(&rows, stride)
         };
 
-        let wide = self.n_scalars > N_SCALARS;
         let (my_len, en_len) = (me.body.len() as f32, enemy.body.len() as f32);
         let (my_t, en_t) = (v.my_count as f32, v.enemy_count as f32);
         let never = |t: i32| if t == 0 { 1.0 } else { t.min(20) as f32 / 20.0 };
@@ -697,5 +748,60 @@ mod tests {
             }
         }
         assert!(checked > 0 || TESTS.is_empty(), "no test positions checked");
+    }
+
+    /// Speed of the net alone: `cargo test --release -p snake-ai nn::tests::bench_forward -- --ignored --nocapture` (inside base/ after prepare.sh).
+    #[test]
+    #[ignore]
+    fn bench_forward() {
+        let nets: Vec<Net> = WEIGHTS.iter().map(|&(_, _, b)| parse(b)).collect();
+        for &(w, h, bytes) in TESTS {
+            let net = nets.iter().find(|n| n.w == w && n.h == h).unwrap();
+            let n = (w * h) as usize;
+            let rec = 44 + 2 * n;
+            let mut items = vec![];
+            for chunk in bytes.chunks_exact(rec + 5) {
+                let p = chunk[0] as usize;
+                let r = &chunk[5..];
+                let i32_at = |o: usize| i32::from_le_bytes(r[o..o + 4].try_into().unwrap());
+                let u16_at = |o: usize| u16::from_le_bytes([r[o], r[o + 1]]);
+                let cells: Vec<u16> = (0..n).map(|i| u16_at(44 + 2 * i)).collect();
+                let mut bodies: [Vec<(usize, Point)>; 2] = [vec![], vec![]];
+                let mut food = vec![];
+                for (i, &c) in cells.iter().enumerate() {
+                    let pt = Point { x: (i as i32) % w, y: (i as i32) / w };
+                    match (c & 0xFFF) >> 8 {
+                        1 => bodies[0].push(((c & 0xFF) as usize, pt)),
+                        2 => bodies[1].push(((c & 0xFF) as usize, pt)),
+                        _ if c & 0xFFF == 1 => food.push(pt),
+                        _ => {}
+                    }
+                }
+                for b in &mut bodies { b.sort_by_key(|&(k, _)| k); }
+                let state = |s: usize| AgentState { body: FastBody::from_points(bodies[s].iter().map(|&(_, p)| p)), health: r[8 + s] as i32 };
+                let (me, enemy) = (state(p), state(1 - p));
+                let mut grid = Grid::<7, 448>::from_state(w, h, &food, &me.body, &enemy.body);
+                let (v, mine, theirs) = eval_voronoi(&mut grid, &me, &enemy);
+                let hand = i32_at(24 + 4 * p);
+                items.push((grid, me, enemy, v, mine, theirs, hand));
+            }
+            let reps = 4000;
+            let mut best = f64::MAX;
+            let mut sink = 0f32;
+            let mut bits = 0u64;
+            for (k, (g, me, en, v, m, th, hand)) in items.iter().enumerate() {
+                bits ^= (net.forward(g, me, en, v, m, th, *hand).to_bits() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15 ^ k as u64);
+            }
+            for _ in 0..7 {
+                let t = std::time::Instant::now();
+                for _ in 0..reps {
+                    for (g, me, en, v, m, th, hand) in &items {
+                        sink += net.forward(g, me, en, v, m, th, *hand);
+                    }
+                }
+                best = best.min(t.elapsed().as_secs_f64() * 1e9 / (reps * items.len()) as f64);
+            }
+            eprintln!("BENCH {w}x{h}: {best:.1} ns per forward over {} positions (output bits hash {bits:016x}, sink {sink})", items.len());
+        }
     }
 }
