@@ -61,6 +61,11 @@ without `leaf`. train.py trains on them with the teacher's score alone (they hav
 cuts the buckets on the game's own positions only, so a net trained with them is directly comparable. `--tree-only` leaves out the game's own positions of the
 files that have tree samples, so that only the samples are added to older data (`data_run="<mix runs> <leaf run>"`). `--td` does not work with them.
 
+Game variety. `weak_depth` D (`gen.py --weak-depth D --weak-pct P`) makes P percent of the games mismatches: one snake (random) searches only to depth D for the
+whole game. The records are as always (the score fields are still the searches at `depth` of both snakes, the teacher is unchanged), only the positions differ.
+`close` C (`--close C`) starts the snakes on random squares with an even head distance of 4 to C instead of the standard start. Both are off by default and the
+data is then byte for byte what it was. (Depth-3 self-play added to the mix helped 16x9 by +21 and hurt 11x11 by -11, hence these.)
+
 `--td M [--td-steps S]` changes the target: a share M of its teacher part comes from the teacher score of the same snake S samples later in the same game
 (about 12 turns each) instead of from this position, and from the game result when the game ends first. The later verdict has seen further and knows how
 the game went, which makes the label less noisy in the middle of a game. 0 (the default) is the target as before.

@@ -2,7 +2,7 @@
 # `engine` (none = the engine as it is) and write sampled positions with the game result (layout: bench-depth/harness/src/datagen.rs).
 # Download with: gh run download <id> -R <repo> -p "data-*" -D nn_data      then train with bench-depth/nn/train.py.
 name: nn-data
-run-name: data ${{ inputs.name || 'unnamed' }} | engine=${{ inputs.engine }} depth=${{ inputs.depth }} teacher=${{ inputs.teacher }} leaf=${{ inputs.leaf }}/${{ inputs.leaf_dev }} ${{ inputs.minutes }}min
+run-name: data ${{ inputs.name || 'unnamed' }} | engine=${{ inputs.engine }} depth=${{ inputs.depth }} teacher=${{ inputs.teacher }} leaf=${{ inputs.leaf }}/${{ inputs.leaf_dev }} weak=${{ inputs.weak_depth }}/${{ inputs.weak_pct }} close=${{ inputs.close }} ${{ inputs.minutes }}min
 
 on:
   workflow_dispatch:
@@ -30,6 +30,15 @@ on:
         default: "0"
       leaf_dev:
         description: "With leaf > 0: 0 = tree samples by random play; > 0 = by searched moves with one forced random move and this percent of other random moves"
+        default: "0"
+      weak_depth:
+        description: "0 = off; > 0 (below depth): in weak_pct percent of the games one snake (random) searches only to this depth, so the games are mismatches (the teacher and the records are unchanged)"
+        default: "0"
+      weak_pct:
+        description: "With weak_depth > 0: percent of the games that have a weak snake"
+        default: "50"
+      close:
+        description: "0 = standard starts; >= 4: the snakes start on random squares with an even head distance of 4 to this, so the fight begins at once"
         default: "0"
       minutes:
         description: "How long each worker keeps playing new games"
@@ -66,7 +75,7 @@ jobs:
         working-directory: bench-depth
         run: >
           python3 nn/gen.py --shard ${{ matrix.shard }} --workers 3 --boards "${{ inputs.boards }}" --depth "${{ inputs.depth }}"
-          --teacher "${{ inputs.teacher }}" --every "${{ inputs.every }}" --explore "${{ inputs.explore }}" --leaf "${{ inputs.leaf }}" --leaf-dev "${{ inputs.leaf_dev }}" --minutes "${{ inputs.minutes }}"
+          --teacher "${{ inputs.teacher }}" --every "${{ inputs.every }}" --explore "${{ inputs.explore }}" --leaf "${{ inputs.leaf }}" --leaf-dev "${{ inputs.leaf_dev }}" --weak-depth "${{ inputs.weak_depth }}" --weak-pct "${{ inputs.weak_pct }}" --close "${{ inputs.close }}" --minutes "${{ inputs.minutes }}"
           --max-turns "${{ inputs.max_turns }}" --out data
       # Uploads fail now and then on a transient network error (e.g. DNS: EAI_AGAIN), which would lose this worker's results: try up to three times.
       - uses: actions/upload-artifact@v7

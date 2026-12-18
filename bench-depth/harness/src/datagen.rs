@@ -33,11 +33,21 @@
 //!     bits 12-13: the Voronoi territory the eval uses (`heuristics::eval_voronoi`): 1 = snake 0's cell, 2 = snake 1's, 0 = nobody's.
 //!                 Taken from snake 0's point of view; the file's `asym` count at the end of the run says how often snake 1's view differed.
 //!
+//! Optional variety for the games themselves (all off by default; with them off the output is byte for byte what it was):
+//!
+//!   `weak_depth` > 0 and `weak_pct`: in `weak_pct` percent of the games (chosen at random) one snake, also chosen at random, searches only to
+//!   `weak_depth` for the whole game, so the game is a mismatch and goes through positions that two equal snakes seldom reach. The records are the
+//!   same: on a sampled position the score fields are still the searches at `depth` of both snakes (an extra search for the weak one), the teacher is
+//!   unchanged, so only the positions differ.
+//!
+//!   `close` > 0: the snakes do not start from the standard squares but from two random squares (one square from the edge, like the standard ones)
+//!   with an even head distance of at most `close` (and at least 4), so that the fight starts at once instead of after a long walk.
+//!
 //! bench-depth/nn/train.py reads these files.
 use std::io::Write;
 use std::time::Instant;
 
-use snake_domain::{Direction, SimConfig, simulate_turn};
+use snake_domain::{Direction, FoodSettings, GameState, LcgRng, Point, SNAKE_START_SIZE, SimConfig, Snake, place_initial_standard_food, simulate_turn};
 
 use crate::{Start, base, init_state};
 
@@ -109,6 +119,33 @@ impl Xorshift {
     fn unit(&mut self) -> f64 {
         (self.next() >> 11) as f64 / (1u64 << 53) as f64
     }
+}
+
+/// A game that starts with the heads close: head 0 on a random square one square in from the edge, head 1 on another one at an even Manhattan distance
+/// between 4 and `close`; bodies stacked on the head like the standard start; food placed the standard way. Square choices use `rng`, not the game's.
+fn close_start(w: i32, h: i32, seed: u32, close: i32, rng: &mut Xorshift) -> (GameState, LcgRng) {
+    let (a, b) = loop {
+        let a = Point { x: 1 + (rng.next() % (w - 2) as u64) as i32, y: 1 + (rng.next() % (h - 2) as u64) as i32 };
+        let near: Vec<Point> = (1..h - 1)
+            .flat_map(|y| (1..w - 1).map(move |x| Point { x, y }))
+            .filter(|p| {
+                let d = (p.x - a.x).abs() + (p.y - a.y).abs();
+                d >= 4 && d <= close && d % 2 == 0
+            })
+            .collect();
+        if !near.is_empty() {
+            break (a, near[(rng.next() % near.len() as u64) as usize]);
+        }
+    };
+    let mut game_rng = LcgRng::new(seed);
+    let snakes = vec![
+        Snake::new("local", "local", vec![a; SNAKE_START_SIZE], 100),
+        Snake::new("opponent", "opponent", vec![b; SNAKE_START_SIZE], 100),
+    ];
+    let mut food = Vec::new();
+    place_initial_standard_food(&mut game_rng, w, h, &snakes, &mut food, FoodSettings::default());
+    let state = GameState { turn: 0, seed: seed as u64, board: snake_domain::Board { width: w, height: h, food, snakes } };
+    (state, game_rng)
 }
 
 /// Moves of snake `i` that stay on the board and do not run into a body (a tail is about to leave, so it counts as free).
@@ -226,8 +263,8 @@ fn record(
 }
 
 pub fn run(a: &[String]) {
-    if a.len() != 14 && a.len() != 15 {
-        eprintln!("usage: harness gen <seed0> <games> <w> <h> <max_turns> <depth> <teacher> <every> <explore_pct> <leaf> <max_secs> <out> [<leaf_dev>]");
+    if a.len() < 14 || a.len() > 18 {
+        eprintln!("usage: harness gen <seed0> <games> <w> <h> <max_turns> <depth> <teacher> <every> <explore_pct> <leaf> <max_secs> <out> [<leaf_dev> [<weak_depth> <weak_pct> [<close>]]]");
         std::process::exit(2);
     }
     let seed0: u32 = a[2].parse().unwrap();
@@ -241,6 +278,11 @@ pub fn run(a: &[String]) {
     let leaf: f64 = a[11].parse::<f64>().unwrap().max(0.0);
     let max_secs: f64 = a[12].parse().unwrap();
     let leaf_dev: f64 = a.get(14).map_or(0.0, |v| v.parse::<f64>().unwrap().max(0.0) / 100.0);
+    let weak_depth: usize = a.get(15).map_or(0, |v| v.parse().unwrap());
+    let weak_pct: f64 = a.get(16).map_or(0.0, |v| v.parse::<f64>().unwrap().clamp(0.0, 100.0) / 100.0);
+    let close: i32 = a.get(17).map_or(0, |v| v.parse().unwrap());
+    assert!(weak_depth == 0 || weak_depth < depth, "weak_depth must be below depth");
+    assert!(close == 0 || (close >= 4 && w >= 4 && h >= 4), "close must be at least 4");
     let searched = (leaf_dev > 0.0).then_some((depth, leaf_dev));
     let mut out = std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(&a[13]).expect("cannot open out"));
     base::warm(w, h, depth.max(teacher));
@@ -255,7 +297,10 @@ pub fn run(a: &[String]) {
         let mut rng = Xorshift(0x9E37_79B9_7F4A_7C15 ^ ((seed as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03)));
         let mut leaf_rng = Xorshift(0xC2B2_AE3D_27D4_EB4F ^ ((seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
         let phase = (rng.next() % every as u64) as u32;
-        let (mut state, mut sim_rng) = init_state(w, h, Start::Standard, seed);
+        // Their own random numbers, drawn only when an option is on, so the game's and the tree samples' are the same as ever.
+        let mut opt_rng = Xorshift(0x1656_67B1_9E37_79F9 ^ ((seed as u64 + 1).wrapping_mul(0xA24B_AED4_963E_E407)));
+        let weak_side = (weak_depth > 0 && opt_rng.unit() < weak_pct).then(|| (opt_rng.next() % 2) as usize);
+        let (mut state, mut sim_rng) = if close > 0 { close_start(w, h, seed, close, &mut opt_rng) } else { init_state(w, h, Start::Standard, seed) };
         let mut records: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut leaves: Vec<(u32, Vec<u8>)> = Vec::new();
         while state.turn < max_turns && state.board.snakes.iter().filter(|s| s.alive && !s.body.is_empty()).count() == 2 {
@@ -264,8 +309,13 @@ pub fn run(a: &[String]) {
             let hp: Vec<i32> = state.board.snakes.iter().map(|s| s.health).collect();
             let mut intents = [Direction::Up; 2];
             let mut scores = [0i32; 2];
+            let sampled = state.turn >= FIRST_SAMPLE_TURN && (state.turn + phase) % every == 0;
             for i in 0..2 {
-                let (mv, score) = eng::decide(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], &food, w, h, depth);
+                let weak = weak_side == Some(i);
+                let (mv, mut score) = eng::decide(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], &food, w, h, if weak { weak_depth } else { depth });
+                if weak && sampled {
+                    score = eng::decide(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], &food, w, h, depth).1;
+                }
                 intents[i] = mv;
                 scores[i] = score;
                 if rng.unit() < explore {
@@ -275,7 +325,7 @@ pub fn run(a: &[String]) {
                     }
                 }
             }
-            if state.turn >= FIRST_SAMPLE_TURN && (state.turn + phase) % every == 0 {
+            if sampled {
                 records.push((state.turn, sample(state.turn, w, h, &bodies, &hp, &food, Some(scores), depth, teacher, &mut asym)));
                 if leaf > 0.0 {
                     let count = leaf as u32 + (leaf_rng.unit() < leaf.fract()) as u32;
@@ -319,4 +369,29 @@ pub fn run(a: &[String]) {
         out.flush().unwrap();
     }
     eprintln!("gen {w}x{h}: {n_games} games, {n_pos} positions (and {n_leaf} tree samples), {asym} with a territory that differs between the two snakes' views, {:.0} s", started.elapsed().as_secs_f64());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_starts_are_close_and_legal() {
+        for (w, h) in [(11, 11), (16, 9)] {
+            for close in [4, 6, 10] {
+                let mut rng = Xorshift(12345);
+                for seed in 0..300 {
+                    let (s, _) = close_start(w, h, seed, close, &mut rng);
+                    let (a, b) = (s.board.snakes[0].body[0], s.board.snakes[1].body[0]);
+                    let d = (a.x - b.x).abs() + (a.y - b.y).abs();
+                    assert!(d >= 4 && d <= close && d % 2 == 0, "head distance {d} for close {close}");
+                    for p in [a, b] {
+                        assert!(p.x >= 1 && p.y >= 1 && p.x <= w - 2 && p.y <= h - 2);
+                    }
+                    assert_eq!(s.board.snakes[0].body.len(), SNAKE_START_SIZE);
+                    assert!(!s.board.food.is_empty() && s.board.food.iter().all(|f| *f != a && *f != b));
+                }
+            }
+        }
+    }
 }
