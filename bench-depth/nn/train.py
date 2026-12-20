@@ -62,36 +62,97 @@ def parse_bands(text):
     return kind, int(t)
 
 
-def load(paths, w, h, max_pos, tree_only=False):
+def read_records(path, dt, base, tree_only):
+    """The records of one file and the number of the game each belongs to (`base` = the games counted so far); see `load`."""
+    raw = gzip.open(path).read() if path.endswith(".gz") else open(path, "rb").read()
+    if len(raw) % dt.itemsize:
+        raw = raw[: len(raw) - len(raw) % dt.itemsize]
+    a = np.frombuffer(raw, dtype=dt)
+    turn = a["turn"].astype(np.int64)
+    leaf = (a["flags"] & 2) != 0
+    new = np.concatenate([[True], ~leaf[1:] & (leaf[:-1] | (turn[1:] <= turn[:-1]))])
+    gid = base + np.cumsum(new)
+    base += int(new.sum()) + 1
+    if tree_only and leaf.any():
+        a, gid = a[leaf], gid[leaf]
+    return a, gid, base
+
+
+def load(paths, w, h, max_pos, tree_only=False, tree_keep=1.0, seed=1):
     """All the positions of the files and the number of the game each belongs to. A game's own records come first (the turn goes up), then its tree
-    samples (flag bit 1; see datagen.rs), which belong to the same game. With `tree_only`, a file that has tree samples gives only those."""
+    samples (flag bit 1; see datagen.rs), which belong to the same game. With `tree_only`, a file that has tree samples gives only those.
+    With `tree_keep` < 1, each tree sample is kept with that probability (the draws come from one stream over the positions in file order).
+    Without `max_pos` the thinning is done file by file, so that the whole data never exists twice in memory (reading everything and then
+    concatenating and thinning needs about twice the memory of the data, which is what runs a runner out of memory on a large data set)."""
     n = w * h
     dt = rec_dtype(n)
     assert dt.itemsize == HEADER + 2 * n
+    rng = np.random.default_rng(seed + 12345)
+    return_freed_memory_to_os()
+    if not max_pos:
+        parts, game, base = [], [], 0
+        for path in paths:
+            a, gid, base = read_records(path, dt, base, tree_only)
+            leaf = (a["flags"] & 2) != 0
+            if tree_keep < 1.0:
+                keep = ~leaf | (rng.random(len(a)) < tree_keep)
+                a, gid = a[keep], gid[keep]          # a copy, so that the file's own bytes can go
+            else:
+                a = a.copy()
+            parts.append(a)
+            game.append(gid)
+            del a, gid, leaf
+        a = np.empty(sum(len(p) for p in parts), dtype=dt)
+        pos = 0
+        for i in range(len(parts)):                  # moved one by one, each part freed once it is in place
+            p, parts[i] = parts[i], None
+            a[pos: pos + len(p)] = p
+            pos += len(p)
+            del p
+        return a, np.concatenate(game)
     parts, game, base = [], [], 0
     total = 0
     for i, path in enumerate(paths):
-        raw = gzip.open(path).read() if path.endswith(".gz") else open(path, "rb").read()
-        if len(raw) % dt.itemsize:
-            raw = raw[: len(raw) - len(raw) % dt.itemsize]
-        a = np.frombuffer(raw, dtype=dt)
-        turn = a["turn"].astype(np.int64)
-        leaf = (a["flags"] & 2) != 0
-        new = np.concatenate([[True], ~leaf[1:] & (leaf[:-1] | (turn[1:] <= turn[:-1]))])
-        gid = base + np.cumsum(new)
-        base += int(new.sum()) + 1
-        if tree_only and leaf.any():
-            a, gid = a[leaf], gid[leaf]
+        a, gid, base = read_records(path, dt, base, tree_only)
         game.append(gid)
         parts.append(a)
         total += len(a)
-        if max_pos and total >= max_pos:
+        if total >= max_pos:
             break
     a = np.concatenate(parts)
     game = np.concatenate(game)
-    if max_pos and len(a) > max_pos:
+    if len(a) > max_pos:
         a, game = a[:max_pos], game[:max_pos]
+    leaf = (a["flags"] & 2) != 0
+    if tree_keep < 1.0 and leaf.any():
+        keep = ~leaf | (rng.random(len(a)) < tree_keep)
+        a, game = a[keep], game[keep]
     return a, game
+
+
+def return_freed_memory_to_os():
+    """glibc keeps freed blocks of up to 32 MB in its own heap once it has seen some freed (the file by file reading in `load` frees many), which
+    makes the process look about twice as large as its data. A fixed threshold makes every block of 64 KB or more its own mapping, given back
+    the moment it is freed. Only changes where memory is taken from; no value changes."""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").mallopt(-3, 65536)      # M_MMAP_THRESHOLD
+    except (OSError, AttributeError):
+        pass
+
+
+def rss_mb():
+    """Memory of this process in MB: now and at its peak (Linux; zeros elsewhere)."""
+    now = peak = 0
+    try:
+        for line in open("/proc/self/status"):
+            if line.startswith("VmRSS:"):
+                now = int(line.split()[1]) // 1024
+            elif line.startswith("VmHWM:"):
+                peak = int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return now, peak
 
 
 def sealed_of(cells, len0, len1, w, h):
@@ -336,12 +397,10 @@ def main():
     if not paths:
         sys.exit(f"no pos_{a_.board}_*.bin(.gz) files under {a_.data}")
     t0 = time.time()
-    a, game = load(paths, w, h, a_.max_pos, a_.tree_only)
+    a, game = load(paths, w, h, a_.max_pos, a_.tree_only, a_.tree_keep, a_.seed)
     leaf = (a["flags"] & 2) != 0
-    if a_.tree_keep < 1.0 and leaf.any():
-        keep = ~leaf | (np.random.default_rng(a_.seed + 12345).random(len(a)) < a_.tree_keep)
-        a, game, leaf = a[keep], game[keep], leaf[keep]
     print(f"{len(a)} positions from {len(paths)} files, {len(np.unique(game))} games, loaded in {time.time() - t0:.0f} s; device {dev}")
+    print("memory after loading: %d MB, peak %d MB" % rss_mb(), flush=True)
     if leaf.any():
         print(f"{int(leaf.sum())} of the positions are tree samples: labelled by the teacher alone, never used for validation")
         assert a_.td == 0, "--td does not work with tree samples"
@@ -466,7 +525,7 @@ def main():
             tot += float(loss)
         res = validate(net)
         print(f"epoch {epoch + 1}/{a_.epochs}: train loss {tot / steps_per_epoch:.4f}, validation log-loss vs result: net {res['net'][0]:.4f} "
-              f"(hand eval {res['hand eval'][0]:.4f}), {time.time() - t0:.0f} s")
+              f"(hand eval {res['hand eval'][0]:.4f}), {time.time() - t0:.0f} s, memory {rss_mb()[0]} MB (peak {rss_mb()[1]})")
         if res["net"][0] < best:
             best, best_state = res["net"][0], {k: v.detach().clone() for k, v in net.state_dict().items()}
     net.load_state_dict(best_state)
