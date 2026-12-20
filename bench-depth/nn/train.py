@@ -78,21 +78,32 @@ def read_records(path, dt, base, tree_only):
     return a, gid, base
 
 
-def load(paths, w, h, max_pos, tree_only=False, tree_keep=1.0, seed=1):
+def load(paths, w, h, max_pos, tree_only=False, tree_keep=1.0, seed=1, subsample=1.0):
     """All the positions of the files and the number of the game each belongs to. A game's own records come first (the turn goes up), then its tree
     samples (flag bit 1; see datagen.rs), which belong to the same game. With `tree_only`, a file that has tree samples gives only those.
     With `tree_keep` < 1, each tree sample is kept with that probability (the draws come from one stream over the positions in file order).
+    With `subsample` < 1, each game (its records and its tree samples together) is kept with that probability, before anything else is thinned.
     Without `max_pos` the thinning is done file by file, so that the whole data never exists twice in memory (reading everything and then
     concatenating and thinning needs about twice the memory of the data, which is what runs a runner out of memory on a large data set)."""
     n = w * h
     dt = rec_dtype(n)
     assert dt.itemsize == HEADER + 2 * n
     rng = np.random.default_rng(seed + 12345)
+    rng_games = np.random.default_rng(seed + 54321)
     return_freed_memory_to_os()
+
+    def pick_games(a, gid):
+        if subsample >= 1.0:
+            return a, gid
+        games, inv = np.unique(gid, return_inverse=True)
+        mask = (rng_games.random(len(games)) < subsample)[inv]
+        return a[mask], gid[mask]
+
     if not max_pos:
         parts, game, base = [], [], 0
         for path in paths:
             a, gid, base = read_records(path, dt, base, tree_only)
+            a, gid = pick_games(a, gid)
             leaf = (a["flags"] & 2) != 0
             if tree_keep < 1.0:
                 keep = ~leaf | (rng.random(len(a)) < tree_keep)
@@ -114,6 +125,7 @@ def load(paths, w, h, max_pos, tree_only=False, tree_keep=1.0, seed=1):
     total = 0
     for i, path in enumerate(paths):
         a, gid, base = read_records(path, dt, base, tree_only)
+        a, gid = pick_games(a, gid)
         game.append(gid)
         parts.append(a)
         total += len(a)
@@ -348,6 +360,7 @@ def view(a, idx, dev):
 
 
 def main():
+    sys.stdout.reconfigure(line_buffering=True)      # the log is read while the job runs, so every line goes out at once (piped output is otherwise held back)
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", required=True, help="directory with pos_<w>x<h>_*.bin(.gz) files (searched recursively)")
     ap.add_argument("--board", required=True, help="e.g. 11x11")
@@ -376,6 +389,7 @@ def main():
     ap.add_argument("--init-out", type=float, default=0.0,
                     help="0 = the output layer starts at zero, so training starts from the hand eval (the default). S > 0: its weights start random normal with this standard deviation")
     ap.add_argument("--max-pos", type=int, default=0, help="use at most this many positions (0 = all)")
+    ap.add_argument("--subsample", type=float, default=1.0, help="keep this fraction of the games, chosen at random from all the files (1 = all). Memory is about 0.4 KB per position (a 16 GB runner holds about 35 million) and the time is in proportion to the positions")
     ap.add_argument("--tree-keep", type=float, default=0.5,
                     help="use only this random share of the tree samples (0.1 = a tenth): they are a share of the data that changes how the net is spent, so it has to be tuned (0.5 won; 0.25 and 1.0 about equal; no effect on data without tree samples)")
     ap.add_argument("--tree-only", action="store_true",
@@ -397,7 +411,7 @@ def main():
     if not paths:
         sys.exit(f"no pos_{a_.board}_*.bin(.gz) files under {a_.data}")
     t0 = time.time()
-    a, game = load(paths, w, h, a_.max_pos, a_.tree_only, a_.tree_keep, a_.seed)
+    a, game = load(paths, w, h, a_.max_pos, a_.tree_only, a_.tree_keep, a_.seed, a_.subsample)
     leaf = (a["flags"] & 2) != 0
     print(f"{len(a)} positions from {len(paths)} files, {len(np.unique(game))} games, loaded in {time.time() - t0:.0f} s; device {dev}")
     print("memory after loading: %d MB, peak %d MB" % rss_mb(), flush=True)
@@ -498,6 +512,7 @@ def main():
     teach_scale = a_teach if a_.label_temp == 1.0 else a_teach * a_.label_temp
     report(validate(net), "validation before training (the net adds 0, so `net` = hand eval)")
     best, best_state = 1e9, None
+    t_run = time.time()
     for epoch in range(a_.epochs):
         perm = np.random.permutation(2 * len(tr_idx))
         t0, tot = time.time(), 0.0
@@ -522,7 +537,11 @@ def main():
             loss.backward()
             opt.step()
             sched.step()
-            tot += float(loss)
+            tot += float(loss.detach())
+            done = epoch * steps_per_epoch + s + 1
+            if done % 1000 == 0:
+                el = time.time() - t_run
+                print(f"  step {done}/{a_.epochs * steps_per_epoch}: {el / 60:.0f} min so far, about {el / done * (a_.epochs * steps_per_epoch - done) / 60:.0f} min to go, memory {rss_mb()[0]} MB")
         res = validate(net)
         print(f"epoch {epoch + 1}/{a_.epochs}: train loss {tot / steps_per_epoch:.4f}, validation log-loss vs result: net {res['net'][0]:.4f} "
               f"(hand eval {res['hand eval'][0]:.4f}), {time.time() - t0:.0f} s, memory {rss_mb()[0]} MB (peak {rss_mb()[1]})")
