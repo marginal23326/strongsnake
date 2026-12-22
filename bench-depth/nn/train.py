@@ -46,6 +46,52 @@ def rec_dtype(n):
                      ("t0", "<i4"), ("t1", "<i4"), ("ft0", "<i2"), ("ft1", "<i2"), ("cells", "<u2", (n,))])
 
 
+def mem_dtype(n):
+    """A record as `load` keeps it: the same header, and one byte per cell instead of two (see `pack_cells`)."""
+    return np.dtype([(name, rec_dtype(n).fields[name][0]) for name in rec_dtype(n).names if name != "cells"] + [("cells", "u1", (n,))])
+
+
+# One byte per cell holds everything the trainer reads from a cell: the low 4 bits are what is in it (0 nothing, 1 food, 2/3 the head of snake
+# 0/1, 4..9 and 10..15 a body segment of snake 0/1 in body bucket 0..5 of BODY_EDGES), the next 2 bits the territory. The exact segment number
+# is not kept: nothing uses more of it than the bucket (and "frees its cell this turn", which is bucket 0).
+BUCKET_TTL = [1] + BODY_EDGES                       # the smallest number of turns left in each body bucket
+CELL_BASE = [0, 1, 1 << 8, 2 << 8] + [(snake << 8) - ttl for snake in (1, 2) for ttl in BUCKET_TTL]    # + the snake's length for a body
+
+
+def pack_cells(a, dt):
+    """Records as they are in a file -> records as they are kept (mem_dtype)."""
+    out = np.empty(len(a), dtype=dt)
+    for name in dt.names:
+        if name != "cells":
+            out[name] = a[name]
+    # What a cell turns into depends only on its 12 bits of content and its snake's length minus its segment number, so both are table look-ups.
+    content_code = np.zeros(4096, dtype=np.uint8)
+    content_code[1] = 1
+    content_code[[1 << 8, 2 << 8]] = 2, 3                                            # the heads
+    bucket = np.searchsorted(BODY_EDGES, np.arange(512), side="right").astype(np.uint8)
+    for s in range(0, len(a), 16384):                # in chunks, so the temporary arrays stay small
+        c = a["cells"][s: s + 16384]
+        content = c & 0xFFF
+        code = content_code.take(content)
+        body = np.nonzero((content >= 256) & ((content & 0xFF) != 0))
+        cell = content[body]
+        snake = cell >> 8
+        ln = np.where(snake == 1, a["len0"][s: s + 16384][body[0]], a["len1"][s: s + 16384][body[0]]).astype(np.int32)
+        code[body] = (4 + 6 * (snake.astype(np.int32) - 1)) + bucket.take(np.clip(ln - (cell & 0xFF), 0, 511))
+        out["cells"][s: s + 16384] = code | ((c >> 12) & 3).astype(np.uint8) << 4
+    return out
+
+
+def unpack_cells(codes, len0, len1):
+    """Kept cells (B, N) -> the u16 cells of the files as int32, except that a body segment's number is the one that gives its bucket."""
+    c = codes.int()
+    code = c & 15
+    base = torch.tensor(CELL_BASE, dtype=torch.int32, device=c.device)
+    content = torch.index_select(base, 0, code.reshape(-1)).view_as(c)
+    content = content + torch.where(code >= 10, len1.int()[:, None], torch.where(code >= 4, len0.int()[:, None], 0))
+    return content | (c >> 4) << 12
+
+
 def enabled_planes(groups, bands=None):
     planes = [p for bit, planes in sorted(GROUP_PLANES.items()) if groups & bit for p in planes]
     return planes + [17, 18] if bands and groups & 8 else planes     # the territory cells the band rule picks have planes of their own
@@ -78,13 +124,13 @@ def read_records(path, dt, base, tree_only):
     return a, gid, base
 
 
-def load(paths, w, h, max_pos, tree_only=False, tree_keep=1.0, seed=1, subsample=1.0):
-    """All the positions of the files and the number of the game each belongs to. A game's own records come first (the turn goes up), then its tree
+def load(paths, w, h, max_pos, tree_only=False, tree_keep=1.0, seed=1, subsample=1.0, val_every=25):
+    """All the positions of the files (kept as `mem_dtype`: the cells packed), the number of the game each belongs to, and the records as they are
+    in the files of the validation positions only (the test file needs those; in the order of the positions). A game's own records come first (the turn goes up), then its tree
     samples (flag bit 1; see datagen.rs), which belong to the same game. With `tree_only`, a file that has tree samples gives only those.
     With `tree_keep` < 1, each tree sample is kept with that probability (the draws come from one stream over the positions in file order).
     With `subsample` < 1, each game (its records and its tree samples together) is kept with that probability, before anything else is thinned.
-    Without `max_pos` the thinning is done file by file, so that the whole data never exists twice in memory (reading everything and then
-    concatenating and thinning needs about twice the memory of the data, which is what runs a runner out of memory on a large data set)."""
+    The files are thinned and packed one by one, so that the whole data never exists twice in memory."""
     n = w * h
     dt = rec_dtype(n)
     assert dt.itemsize == HEADER + 2 * n
@@ -99,47 +145,40 @@ def load(paths, w, h, max_pos, tree_only=False, tree_keep=1.0, seed=1, subsample
         mask = (rng_games.random(len(games)) < subsample)[inv]
         return a[mask], gid[mask]
 
-    if not max_pos:
-        parts, game, base = [], [], 0
-        for path in paths:
-            a, gid, base = read_records(path, dt, base, tree_only)
-            a, gid = pick_games(a, gid)
-            leaf = (a["flags"] & 2) != 0
-            if tree_keep < 1.0:
-                keep = ~leaf | (rng.random(len(a)) < tree_keep)
-                a, gid = a[keep], gid[keep]          # a copy, so that the file's own bytes can go
-            else:
-                a = a.copy()
-            parts.append(a)
-            game.append(gid)
-            del a, gid, leaf
-        a = np.empty(sum(len(p) for p in parts), dtype=dt)
-        pos = 0
-        for i in range(len(parts)):                  # moved one by one, each part freed once it is in place
-            p, parts[i] = parts[i], None
-            a[pos: pos + len(p)] = p
-            pos += len(p)
-            del p
-        return a, np.concatenate(game)
-    parts, game, base = [], [], 0
+    mdt = mem_dtype(n)
+    parts, game, originals, base = [], [], [], 0
     total = 0
-    for i, path in enumerate(paths):
+    for path in paths:
         a, gid, base = read_records(path, dt, base, tree_only)
         a, gid = pick_games(a, gid)
+        if not max_pos and tree_keep < 1.0:
+            keep = ((a["flags"] & 2) == 0) | (rng.random(len(a)) < tree_keep)
+            a, gid = a[keep], gid[keep]
+        originals.append(a[(gid % val_every == 0) & ((a["flags"] & 2) == 0)])     # a copy, so that the file's own bytes can go
+        parts.append(pack_cells(a, mdt))
         game.append(gid)
-        parts.append(a)
         total += len(a)
-        if total >= max_pos:
+        del a, gid
+        if max_pos and total >= max_pos:
             break
-    a = np.concatenate(parts)
+    a = np.empty(total, dtype=mdt)
+    pos = 0
+    for i in range(len(parts)):                  # moved one by one, each part freed once it is in place
+        p, parts[i] = parts[i], None
+        a[pos: pos + len(p)] = p
+        pos += len(p)
+        del p
     game = np.concatenate(game)
-    if len(a) > max_pos:
-        a, game = a[:max_pos], game[:max_pos]
-    leaf = (a["flags"] & 2) != 0
-    if tree_keep < 1.0 and leaf.any():
-        keep = ~leaf | (rng.random(len(a)) < tree_keep)
-        a, game = a[keep], game[keep]
-    return a, game
+    originals = np.concatenate(originals)
+    if max_pos:
+        if len(a) > max_pos:
+            a, game = a[:max_pos], game[:max_pos]
+        originals = originals[: int(np.count_nonzero((game % val_every == 0) & ((a["flags"] & 2) == 0)))]
+        leaf = (a["flags"] & 2) != 0
+        if tree_keep < 1.0 and leaf.any():
+            keep = ~leaf | (rng.random(len(a)) < tree_keep)
+            a, game = a[keep], game[keep]
+    return a, game, originals
 
 
 def return_freed_memory_to_os():
@@ -389,7 +428,7 @@ def main():
     ap.add_argument("--init-out", type=float, default=0.0,
                     help="0 = the output layer starts at zero, so training starts from the hand eval (the default). S > 0: its weights start random normal with this standard deviation")
     ap.add_argument("--max-pos", type=int, default=0, help="use at most this many positions (0 = all)")
-    ap.add_argument("--subsample", type=float, default=1.0, help="keep this fraction of the games, chosen at random from all the files (1 = all). Memory is about 0.4 KB per position (a 16 GB runner holds about 35 million) and the time is in proportion to the positions")
+    ap.add_argument("--subsample", type=float, default=1.0, help="keep this fraction of the games, chosen at random from all the files (1 = all). Memory is about 0.2 KB per position (a 16 GB runner holds about 70 million) and the time is in proportion to the positions")
     ap.add_argument("--tree-keep", type=float, default=0.5,
                     help="use only this random share of the tree samples (0.1 = a tenth): they are a share of the data that changes how the net is spent, so it has to be tuned (0.5 won; 0.25 and 1.0 about equal; no effect on data without tree samples)")
     ap.add_argument("--tree-only", action="store_true",
@@ -411,7 +450,7 @@ def main():
     if not paths:
         sys.exit(f"no pos_{a_.board}_*.bin(.gz) files under {a_.data}")
     t0 = time.time()
-    a, game = load(paths, w, h, a_.max_pos, a_.tree_only, a_.tree_keep, a_.seed, a_.subsample)
+    a, game, originals = load(paths, w, h, a_.max_pos, a_.tree_only, a_.tree_keep, a_.seed, a_.subsample, a_.val_every)
     leaf = (a["flags"] & 2) != 0
     print(f"{len(a)} positions from {len(paths)} files, {len(np.unique(game))} games, loaded in {time.time() - t0:.0f} s; device {dev}")
     print("memory after loading: %d MB, peak %d MB" % rss_mb(), flush=True)
@@ -423,8 +462,8 @@ def main():
     tr_main = tr_idx[~leaf[tr_idx]]
     assert len(tr_main) > 0 and len(va_idx) > 0, "no game positions to fit the scales on and to validate with"
     leaf_t = torch.as_tensor(leaf, device=dev)
-    cells = torch.as_tensor(a["cells"].view(np.int16), device=dev)
-    allf = view(a, np.arange(len(a)), dev)
+    cells = torch.as_tensor(a["cells"], device=dev)          # packed; `unpack_cells` per batch. Shares the memory of `a` on a CPU
+    assert len(originals) == len(va_idx)
     bands = parse_bands(a_.bands)
     planes_on = enabled_planes(a_.groups, bands)
     nin = len(planes_on) * n
@@ -433,13 +472,17 @@ def main():
     sealed_all = None
     if a_.sealed:
         t0 = time.time()
-        sealed_all = torch.cat([sealed_of(cells[s: s + 50000], allf["len0"][s: s + 50000], allf["len1"][s: s + 50000], w, h) for s in range(0, len(a), 50000)])
+        def sealed_chunk(s):
+            f = view(a, np.arange(s, min(s + 50000, len(a))), dev)
+            return sealed_of(unpack_cells(cells[s: s + 50000], f["len0"], f["len1"]), f["len0"], f["len1"], w, h)
+
+        sealed_all = torch.cat([sealed_chunk(s) for s in range(0, len(a), 50000)])
         print(f"--sealed: the snakes are in separate rooms in {float(sealed_all.float().mean()) * 100:.1f}% of the positions ({time.time() - t0:.0f} s to find out)")
 
     def batch(idx, p, flip):
         idx_t = torch.as_tensor(idx, device=dev)
-        f = {k: v[idx_t] for k, v in allf.items()}
-        x, sc = build(cells[idx_t], p, f, flip, w, h, a_.groups, planes_on, n_scalars, a_.contact > 0, bands)
+        f = view(a, idx, dev)
+        x, sc = build(unpack_cells(cells[idx_t], f["len0"], f["len1"]), p, f, flip, w, h, a_.groups, planes_on, n_scalars, a_.contact > 0, bands)
         if a_.sealed:
             sc = torch.cat([sc, sealed_all[idx_t][:, None].float()], 1)       # only the bucket choice reads this last column
         p0 = p == 0
@@ -514,7 +557,8 @@ def main():
     best, best_state = 1e9, None
     t_run = time.time()
     for epoch in range(a_.epochs):
-        perm = np.random.permutation(2 * len(tr_idx))
+        perm = np.arange(2 * len(tr_idx), dtype=np.int32)      # the same order as np.random.permutation, in half the memory
+        np.random.shuffle(perm)
         t0, tot = time.time(), 0.0
         for s in range(steps_per_epoch):
             sel = perm[s * a_.batch: (s + 1) * a_.batch]
@@ -526,8 +570,7 @@ def main():
                 # The teacher's verdict a few turns later says more about this position than the verdict now: it saw further and knows how the game went.
                 jdx = np.minimum(idx + a_.td_steps, len(a) - 1)
                 ok = torch.as_tensor((idx + a_.td_steps < len(a)) & (game[jdx] == game[idx]), device=dev)
-                jt = torch.as_tensor(jdx, device=dev)
-                te2 = torch.where(p == 0, allf["t0"][jt], allf["t1"][jt]).float()
+                te2 = torch.where(p == 0, torch.as_tensor(a["t0"][jdx], device=dev), torch.as_tensor(a["t1"][jdx], device=dev)).float()
                 teach = (1 - a_.td) * teach + a_.td * torch.where(ok, torch.sigmoid(teach_scale * te2.clamp(-1e6, 1e6)), z)
             lam = a_.lam * (1.0 - leaf_t[torch.as_tensor(idx, device=dev)].float())      # a tree sample has no result of its own: the teacher alone
             target = lam * z + (1 - lam) * teach
@@ -564,10 +607,10 @@ def main():
           f"measured on real positions it is about a tenth of that)")
 
     os.makedirs(a_.out, exist_ok=True)
-    export(net, a_, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch, scale)
+    export(net, a_, w, h, nin, a_eval, originals, va_idx, dev, batch, scale)
 
 
-def export(net, args, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch, w1_scale):
+def export(net, args, w, h, nin, a_eval, originals, va_idx, dev, batch, w1_scale):
     sd = {k: v.detach().cpu().double().numpy().astype("<f4") for k, v in net.state_dict().items()}
     path = f"{args.out}/nn_{w}x{h}.bin"
     nb, h1, h2 = net.nb, args.hidden, args.hidden2
@@ -595,13 +638,14 @@ def export(net, args, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch, w1_
 
     # Test positions: records whose body cells account for both bodies (stacked segments hide cells), with the net's output (no mirroring).
     n = w * h
-    c = a["cells"][va_idx]
-    ok = ((c >> 8 & 3) == 1).sum(1) == a["len0"][va_idx]
-    ok &= ((c >> 8 & 3) == 2).sum(1) == a["len1"][va_idx]
-    ok &= ((c & 0xFFF) == 1).sum(1) == a["nfood"][va_idx]
-    ok &= (a["len0"][va_idx] > 1) & (a["len1"][va_idx] > 1)
+    c = originals["cells"]
+    ok = ((c >> 8 & 3) == 1).sum(1) == originals["len0"]
+    ok &= ((c >> 8 & 3) == 2).sum(1) == originals["len1"]
+    ok &= ((c & 0xFFF) == 1).sum(1) == originals["nfood"]
+    ok &= (originals["len0"] > 1) & (originals["len1"] > 1)
     good = np.flatnonzero(ok)
-    pick = va_idx[good[np.linspace(0, len(good) - 1, min(64, len(good))).astype(int)]] if len(good) else va_idx[:0]     # spread over all the validation games
+    at = good[np.linspace(0, len(good) - 1, min(64, len(good))).astype(int)] if len(good) else np.arange(0)     # spread over all the validation games
+    pick = va_idx[at]
     # The engine rounds the first layer to 16 bits (nn.rs `quantize`), so the expected outputs are those of the rounded net: the test then differs
     # only by float rounding, and a net with large weights (coarse rounding) cannot trip it.
     qnet = copy.deepcopy(net).eval()
@@ -617,9 +661,9 @@ def export(net, args, w, h, nin, a_eval, a, game, va_idx, cells, dev, batch, w1_
     dt = rec_dtype(n)
     with open(f"{args.out}/nn_{w}x{h}.test", "wb") as f:
         for pv in (0, 1):
-            for i, rec in enumerate(pick):
+            for i, rec in enumerate(at):
                 f.write(struct.pack("<Bf", pv, float(out[pv][i])))
-                f.write(a[rec: rec + 1].tobytes())
+                f.write(originals[rec: rec + 1].tobytes())
     json.dump({"board": f"{w}x{h}", "buckets": nb, "contact": net.contact, "lead": net.lead, "sealed": net.sealed, "bands": args.bands, "linear": net.linear, "hidden": args.hidden, "hidden2": args.hidden2, "groups": args.groups, "features": args.features, "eval_per_logit": 1.0 / a_eval,
                "test_positions": int(len(pick))}, open(f"{args.out}/nn_{w}x{h}.json", "w"))
 
