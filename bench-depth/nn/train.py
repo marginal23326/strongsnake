@@ -126,11 +126,55 @@ def read_records(path, dt, base, tree_only):
     return a, gid, base
 
 
-def load(paths, w, h, max_pos, tree_only=False, tree_keep=1.0, seed=1, subsample=1.0, val_every=25):
+class Seen:
+    """The positions met so far, as 64-bit hashes in a few sorted arrays (8 bytes a position, merged as they grow)."""
+
+    def __init__(self, n):
+        rng = np.random.default_rng(987654321)                  # fixed: the same files give the same result
+        self.mult = rng.integers(1, 2**63, n + 5, dtype=np.uint64) * 2 + 1
+        self.parts = []
+
+    def keys(self, a):
+        """A hash of what the net is given: the cells, the healths, the lengths and the food count."""
+        n = len(self.mult) - 5
+        k = np.zeros(len(a), dtype=np.uint64)
+        for s in range(0, len(a), 20000):                       # in chunks: 8 bytes a cell
+            k[s: s + 20000] = (a["cells"][s: s + 20000].astype(np.uint64) * self.mult[:n]).sum(1, dtype=np.uint64)
+        for i, name in enumerate(("hp0", "hp1", "len0", "len1", "nfood")):
+            k += a[name].astype(np.uint64) * self.mult[n + i]
+        return k
+
+    def new(self, a):
+        """Mask of the records whose position was not met before (the first of equal ones counts), which are remembered."""
+        k = self.keys(a)
+        uniq, first = np.unique(k, return_index=True)
+        fresh = np.ones(len(uniq), dtype=bool)
+        for part in self.parts:
+            at = np.minimum(np.searchsorted(part, uniq), len(part) - 1)
+            fresh &= part[at] != uniq
+        if fresh.any():
+            self.parts.append(uniq[fresh])
+            while len(self.parts) > 1 and len(self.parts[-2]) <= 2 * len(self.parts[-1]):
+                last = self.parts.pop()
+                self.parts[-1] = np.sort(np.concatenate([self.parts[-1], last]), kind="mergesort")
+        mask = np.zeros(len(a), dtype=bool)
+        mask[first[fresh]] = True
+        return mask
+
+
+def data_name(path, root):
+    """The folder of a data file directly under `root` (nn-train downloads each run into a folder named by its id)."""
+    rel = os.path.relpath(path, root) if root else path
+    return rel.split(os.sep)[0] if os.sep in rel else "."
+
+
+def load(paths, w, h, max_pos, tree_only=False, tree_keep=1.0, seed=1, subsample=1.0, val_every=25, dedup=False, root=""):
     """All the positions of the files (kept as `mem_dtype`: the cells packed), the number of the game each belongs to, and the records as they are
     in the files of the validation positions only (the test file needs those; in the order of the positions). A game's own records come first (the turn goes up), then its tree
     samples (flag bit 1; see datagen.rs), which belong to the same game. With `tree_only`, a file that has tree samples gives only those.
     With `tree_keep` < 1, each tree sample is kept with that probability (the draws come from one stream over the positions in file order).
+    With `dedup`, a position that an earlier file (or this one) already holds is dropped: the same seed gives the same game, so data runs of the same
+    engine and depth repeat each other.
     With `subsample` < 1, each game (its records and its tree samples together) is kept with that probability, before anything else is thinned.
     The files are thinned and packed one by one, so that the whole data never exists twice in memory."""
     n = w * h
@@ -150,8 +194,17 @@ def load(paths, w, h, max_pos, tree_only=False, tree_keep=1.0, seed=1, subsample
     mdt = mem_dtype(n)
     parts, game, originals, base = [], [], [], 0
     total = 0
+    seen = Seen(n) if dedup else None
+    counts = {}                                             # data folder -> [positions, duplicates]
     for path in paths:
         a, gid, base = read_records(path, dt, base, tree_only)
+        if seen is not None:
+            mask = seen.new(a)
+            c = counts.setdefault(data_name(path, root), [0, 0])
+            c[0] += len(a)
+            c[1] += len(a) - int(mask.sum())
+            if not mask.all():
+                a, gid = a[mask], gid[mask]
         a, gid = pick_games(a, gid)
         if not max_pos and tree_keep < 1.0:
             keep = ((a["flags"] & 2) == 0) | (rng.random(len(a)) < tree_keep)
@@ -172,6 +225,10 @@ def load(paths, w, h, max_pos, tree_only=False, tree_keep=1.0, seed=1, subsample
         del p
     game = np.concatenate(game)
     originals = np.concatenate(originals)
+    if counts:
+        dups, out_of = sum(c[1] for c in counts.values()), sum(c[0] for c in counts.values())
+        print(f"duplicates: {dups} of {out_of} positions read were already there and are dropped. Per data folder: "
+              + ", ".join(f"{k} {c[1]}/{c[0]}" for k, c in counts.items()))
     if max_pos:
         if len(a) > max_pos:
             a, game = a[:max_pos], game[:max_pos]
@@ -549,6 +606,7 @@ def main():
                     help="use only this random share of the tree samples (0.1 = a tenth): they are a share of the data that changes how the net is spent, so it has to be tuned (0.5 won; 0.25 and 1.0 about equal; no effect on data without tree samples)")
     ap.add_argument("--tree-only", action="store_true",
                     help="from a data file that holds tree samples (`gen --leaf`), use only the tree samples, not the game's own positions (files without any are used whole)")
+    ap.add_argument("--keep-duplicates", action="store_true", help="train on every record, also when the same position is there several times (data runs before the seeds differed per run repeat each other's games)")
     ap.add_argument("--val-every", type=int, default=25, help="every this many games, one goes to validation")
     ap.add_argument("--init", default="", help="start from the weights of an earlier net instead of from nothing: a tag (nn/weights/<tag>/nn_<board>.bin) or a file name, where {board} stands for the board. Its hidden sizes, groups, buckets and eval scale are used. Give a lower --lr and fewer --epochs with it")
     ap.add_argument("--canon", action="store_true", help="mirror every position so that my head is in the low-left quarter of the board; the net learns one orientation instead of four (the engine does the same, at no cost per position)")
@@ -571,7 +629,7 @@ def main():
     if not paths:
         sys.exit(f"no pos_{a_.board}_*.bin(.gz) files under {a_.data}")
     t0 = time.time()
-    a, game, originals = load(paths, w, h, a_.max_pos, a_.tree_only, a_.tree_keep, a_.seed, a_.subsample, a_.val_every)
+    a, game, originals = load(paths, w, h, a_.max_pos, a_.tree_only, a_.tree_keep, a_.seed, a_.subsample, a_.val_every, not a_.keep_duplicates, a_.data)
     leaf = (a["flags"] & 2) != 0
     print(f"{len(a)} positions from {len(paths)} files, {len(np.unique(game))} games, loaded in {time.time() - t0:.0f} s; device {dev}")
     print("memory after loading: %d MB, peak %d MB" % rss_mb(), flush=True)

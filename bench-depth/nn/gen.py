@@ -3,8 +3,8 @@
 
   python3 nn/gen.py --shard K [--workers 3] [--boards 11x11,16x9] [--depth 4] [--teacher 0] [--every 12] [--explore 2] [--leaf 0] [--leaf-dev 0] [--weak-depth 0 --weak-pct 50] [--close 0] [--minutes 20] --out data
 
-The record layout is described at the top of harness/src/datagen.rs. Seeds of worker k start at 5_000_000 + k * 100_000, so no two workers
-(or shards) share a game."""
+The record layout is described at the top of harness/src/datagen.rs. Seeds of worker k of run number R start at 5_000_000 + R * 6_000_000 +
+k * 100_000, so no two workers, shards or runs share a game."""
 import argparse, gzip, os, shutil, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -29,10 +29,16 @@ def main():
     p.add_argument("--minutes", type=int, default=20)
     p.add_argument("--max-turns", type=int, default=1500)
     p.add_argument("--max-games", type=int, default=10_000_000)
+    p.add_argument("--run", type=int, default=0, help="number of this data run (nn-data gives the workflow's run number): runs with different numbers play different games")
     p.add_argument("--out", default="data")
     a = p.parse_args()
     boards = [tuple(b.split("x")) for b in a.boards.split(",")]
     os.makedirs(a.out, exist_ok=True)
+    # The engine is deterministic: the same seed gives the same game, so two runs with the same seeds only repeat each other. Every run number gets a
+    # block of its own (60 workers at most per block; the seeds are 32 bits, so there are 700 blocks, then they start over).
+    seed_base = 5_000_000 + (a.run % 700) * 60 * SEED_STRIDE
+    if a.shard * a.workers + a.workers > 60:
+        sys.exit("more than 60 workers would run into the next run's seeds")
     procs = []
     for i in range(a.workers):
         k = a.shard * a.workers + i
@@ -40,7 +46,7 @@ def main():
         raw = f"{a.out}/pos_{w}x{h}_{k:03d}.bin"
         if os.path.exists(raw):
             os.remove(raw)
-        cmd = [BIN, "gen", str(5_000_000 + k * SEED_STRIDE), str(a.max_games), w, h, str(a.max_turns), str(a.depth), str(a.teacher),
+        cmd = [BIN, "gen", str(seed_base + k * SEED_STRIDE), str(a.max_games), w, h, str(a.max_turns), str(a.depth), str(a.teacher),
                str(a.every), str(a.explore), str(a.leaf), str(a.minutes * 60), raw, str(a.leaf_dev), str(a.weak_depth), str(a.weak_pct), str(a.close)]
         procs.append((subprocess.Popen(cmd), raw))
     bad = 0

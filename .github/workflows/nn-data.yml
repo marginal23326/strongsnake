@@ -76,6 +76,7 @@ jobs:
         run: >
           python3 nn/gen.py --shard ${{ matrix.shard }} --workers 3 --boards "${{ inputs.boards }}" --depth "${{ inputs.depth }}"
           --teacher "${{ inputs.teacher }}" --every "${{ inputs.every }}" --explore "${{ inputs.explore }}" --leaf "${{ inputs.leaf }}" --leaf-dev "${{ inputs.leaf_dev }}" --weak-depth "${{ inputs.weak_depth }}" --weak-pct "${{ inputs.weak_pct }}" --close "${{ inputs.close }}" --minutes "${{ inputs.minutes }}"
+          --run "${{ github.run_number }}"
           --max-turns "${{ inputs.max_turns }}" --out data
       # Uploads fail now and then on a transient network error (e.g. DNS: EAI_AGAIN), which would lose this worker's results: try up to three times.
       - uses: actions/upload-artifact@v7
