@@ -606,6 +606,9 @@ def main():
                     help="use only this random share of the tree samples (0.1 = a tenth): they are a share of the data that changes how the net is spent, so it has to be tuned (0.5 won; 0.25 and 1.0 about equal; no effect on data without tree samples)")
     ap.add_argument("--tree-only", action="store_true",
                     help="from a data file that holds tree samples (`gen --leaf`), use only the tree samples, not the game's own positions (files without any are used whole)")
+    ap.add_argument("--one-side", action="store_true", help="a measurement: use the label of only one snake of each position (a fixed one, at random), at the same number of training steps. Shows what the second teacher search of a position is worth")
+    ap.add_argument("--label", default="teacher", choices=["teacher", "score"], help="a measurement: `score` takes the target of the game positions from the search the game was played with (free) instead of the deeper teacher; tree samples have only the teacher's")
+    ap.add_argument("--teach-scale", type=float, default=0.0, help="logit per eval unit of the teacher's score, before --label-temp (0 = fitted on this run's data, so it differs between data mixes, and with it how soft the targets are)")
     ap.add_argument("--keep-duplicates", action="store_true", help="train on every record, also when the same position is there several times (data runs before the seeds differed per run repeat each other's games)")
     ap.add_argument("--val-every", type=int, default=25, help="every this many games, one goes to validation")
     ap.add_argument("--init", default="", help="start from the weights of an earlier net instead of from nothing: a tag (nn/weights/<tag>/nn_<board>.bin) or a file name, where {board} stands for the board. Its hidden sizes, groups, buckets and eval scale are used. Give a lower --lr and fewer --epochs with it")
@@ -759,19 +762,25 @@ def main():
         for key, v in res.items():
             print(f"| {key} | " + " | ".join(f"{x:.4f}" for x in v) + " |")
 
-    teach_scale = a_teach if a_.label_temp == 1.0 else a_teach * a_.label_temp
+    used = a_.teach_scale or a_teach
+    teach_scale = used if a_.label_temp == 1.0 else used * a_.label_temp
+    print(f"targets: teacher logit per eval unit {used:.3g} x label temperature {a_.label_temp}")
     report(validate(net), "validation before training" + (" (the net given by --init)" if start else " (the net adds 0, so `net` = hand eval)"))
     best, best_state = 1e9, None
     t_run = time.time()
+    side = np.random.default_rng(a_.seed + 999).integers(0, 2, len(a), dtype=np.int8) if a_.one_side else None
     for epoch in range(a_.epochs):
         perm = np.arange(2 * len(tr_idx), dtype=np.int32)      # the same order as np.random.permutation, in half the memory
         np.random.shuffle(perm)
         t0, tot = time.time(), 0.0
         for s in range(steps_per_epoch):
             sel = perm[s * a_.batch: (s + 1) * a_.batch]
-            idx, p = tr_idx[sel // 2], torch.as_tensor(sel % 2, device=dev).long()
+            idx = tr_idx[sel // 2]
+            p = torch.as_tensor(sel % 2 if side is None else side[idx], device=dev).long()
             flip = int(np.random.randint(8 if can_transpose else 4))
             x, sc, z, ev, sd, te, _ = batch(idx, p, flip)
+            if a_.label == "score":
+                te = torch.where(leaf_t[torch.as_tensor(idx, device=dev)], te, sd)
             teach = torch.sigmoid(teach_scale * te.clamp(-1e6, 1e6))
             if a_.td > 0:
                 # The teacher's verdict a few turns later says more about this position than the verdict now: it saw further and knows how the game went.
