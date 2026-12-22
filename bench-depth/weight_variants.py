@@ -15,6 +15,13 @@ FIELDS = {  # name -> (regex of the line's left part, is_float)
     "fint": (r"intensity: ", True),
     "fthr": (r"threshold: ", True),
     "fexp": (r"exponent: ", True),
+    "leadlate": (r"lead_late: ", False),
+    "leadtwo": (r"lead_two: ", False),
+    "center": (r"center_late: ", False),
+    "notailearly": (r"no_tail_early: ", False),
+    "notaillate": (r"no_tail_late: ", False),
+    "hungry": (r"hungry: ", False),
+    "sealed": (r"sealed: ", False),
 }
 
 path, field, pct = sys.argv[1], sys.argv[2], float(sys.argv[3])

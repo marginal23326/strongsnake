@@ -1,0 +1,84 @@
+# Tunes the eval weights on game results (bench-depth/spsa.py). Every runner tunes on its own from the same start; the summary
+# averages them. Run it again with the printed "start of a next round" while the values are still moving, then bench the
+# printed variant with bench-depth (cand = the variant).
+name: spsa
+run-name: spsa depth ${{ inputs.depth }} | ${{ inputs.minutes }}min
+
+on:
+  workflow_dispatch:
+    inputs:
+      depth:
+        description: "Search depth of both sides"
+        default: "4"
+      minutes:
+        description: "How long each runner tunes"
+        default: "90"
+      boards:
+        description: "Comma-separated boards"
+        default: "11x11,16x9"
+      start:
+        description: "Start values, name=value,... (empty = the engine's defaults); names: bench-depth/tune/src/main.rs"
+        default: ""
+      only:
+        description: "Tune only these parameters (name,...); empty = all"
+        default: ""
+      rate:
+        description: "Step size of the update"
+        default: "0.3"
+
+jobs:
+  tune:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    env:
+      DEPTH: ${{ inputs.depth }}
+      MINUTES: ${{ inputs.minutes }}
+      BOARDS: ${{ inputs.boards }}
+      START: ${{ inputs.start }}
+      ONLY: ${{ inputs.only }}
+      RATE: ${{ inputs.rate }}
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Add the eval terms if the engine lacks them
+        run: grep -q lead_late crates/snake-ai/src/config.rs || git apply bench-depth/eval.patch
+      - name: Build
+        run: |
+          rustup update stable --no-self-update
+          cargo build --release --manifest-path bench-depth/tune/Cargo.toml
+      - name: Tune
+        run: >
+          python3 bench-depth/spsa.py run --out "state-$SHARD.json" --depth "$DEPTH" --minutes "$MINUTES" --boards "$BOARDS"
+          --start "$START" --only "$ONLY" --rate "$RATE" --workers 3
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: spsa-${{ matrix.shard }}
+          path: state-${{ matrix.shard }}.json
+
+  summary:
+    needs: tune
+    if: always()
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Add the eval terms if the engine lacks them
+        run: grep -q lead_late crates/snake-ai/src/config.rs || git apply bench-depth/eval.patch
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: spsa-*
+          path: states
+          merge-multiple: true
+      - name: Merge
+        run: |
+          rustup update stable --no-self-update
+          cargo build --release --manifest-path bench-depth/tune/Cargo.toml
+          python3 bench-depth/spsa.py merge states | tee summary.md | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: spsa-summary
+          path: summary.md

@@ -1,0 +1,16 @@
+[package]
+name = "tune"
+version = "0.1.0"
+edition = "2024"
+
+# Not part of the root workspace: built only by the SPSA tuner (spsa.py, .github/workflows/spsa.yml).
+[workspace]
+
+[dependencies]
+snake-domain = { path = "../../crates/snake-domain" }
+snake-ai = { path = "../../crates/snake-ai" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

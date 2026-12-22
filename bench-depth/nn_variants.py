@@ -67,7 +67,13 @@ def apply(src, variant):
 
     heur = f"{src}/heuristics.rs"
     t = open(heur).read()
-    t = swap(t, heur, "    let voronoi = eval_voronoi(grid, me, enemy).0;\n", "    let (voronoi, nn_mine, nn_theirs) = eval_voronoi(grid, me, enemy);\n", "voronoi call")
+    # The hand eval may or may not keep the territory cells already (the eval terms of eval.patch do).
+    plain = "    let voronoi = eval_voronoi(grid, me, enemy).0;\n"
+    kept = "    let (voronoi, my_cells, enemy_cells) = eval_voronoi(grid, me, enemy);\n"
+    if kept in t:
+        t = swap(t, heur, kept, kept + "    let (nn_mine, nn_theirs) = (my_cells, enemy_cells);\n", "voronoi call")
+    else:
+        t = swap(t, heur, plain, "    let (voronoi, nn_mine, nn_theirs) = eval_voronoi(grid, me, enemy);\n", "voronoi call")
     t = swap(t, heur, "\n    score\n}\n", "\n    score += crate::nn::delta(grid, me, enemy, &voronoi, &nn_mine, &nn_theirs, score);\n    score\n}\n", "end of evaluate_inner")
     open(heur, "w").write(t)
 
