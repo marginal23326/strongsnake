@@ -331,6 +331,43 @@ def build(cells, p, f, flip, w, h, groups, planes_on, n_scalars=N_SCALARS, with_
     return x, sc
 
 
+class Factor(nn.Module):
+    """Shared weights for the first layer that exist only while training (`--factor`), as Stockfish's factorised features do. A position's cell
+    features are rare one by one (one plane on one cell), so each weight learns from few positions; a shared weight learns from all the positions
+    that have any of the features it stands for, and the single weights only have to learn what differs. At the end the shared weights are added
+    into the single ones (`Net.coalesce`), so the exported net and the engine are unchanged. Kinds:
+      plane  one row per plane, for that plane on every cell ("a cell of my territory is worth this")
+      body   one row per side and cell, for a body segment there whatever its bucket
+      line   one row per plane and board row, and per plane and column (distance to a wall, without learning it cell by cell)"""
+
+    def __init__(self, kinds, planes, w, h, h1):
+        super().__init__()
+        self.kinds, self.planes, self.w, self.h = kinds, planes, w, h
+        assert set(kinds) <= {"plane", "body", "line"} and kinds, "--factor takes a comma list of plane, body, line"
+        zeros = lambda *shape: nn.Parameter(torch.zeros(*shape))
+        if "plane" in kinds:
+            self.plane = zeros(h1, len(planes))
+        if "body" in kinds:
+            self.body = zeros(h1, 2, w * h)
+            self.register_buffer("side", torch.tensor([0 if 2 <= q <= 7 else 1 if 8 <= q <= 13 else 2 for q in planes]))
+        if "line" in kinds:
+            self.row = zeros(h1, len(planes), h)
+            self.col = zeros(h1, len(planes), w)
+
+    def forward(self, weight):
+        """`weight` [h1][planes * cells] plus the shared weights."""
+        h1, n = weight.shape[0], self.w * self.h
+        out = weight.view(h1, len(self.planes), n)
+        if "plane" in self.kinds:
+            out = out + self.plane[:, :, None]
+        if "body" in self.kinds:
+            both = torch.cat([self.body, self.body.new_zeros(h1, 1, n)], 1)       # side 2 = not a body plane
+            out = out + both.index_select(1, self.side)
+        if "line" in self.kinds:
+            out = out + (self.row[:, :, :, None] + self.col[:, :, None, :]).reshape(h1, len(self.planes), n)
+        return out.reshape(h1, -1)
+
+
 class Net(nn.Module):
     """Sparse cells and dense numbers -> h1 clipped units (shared) -> h2 clipped units -> 1. With `edges` (the game phase: the total length of
     the two snakes, cut at these values) there is one set of the two upper layers per phase bucket, and the phase picks the set, as Stockfish's
@@ -342,6 +379,7 @@ class Net(nn.Module):
         self.ns, self.contact, self.sealed, self.lead, self.drop = n_scalars, contact, sealed, lead, drop
         self.nb, self.h2, self.linear = (len(edges) + 1) * ((4 if lead else 2) if contact else 1) * (2 if sealed else 1), h2, linear
         self.register_buffer("edges", torch.tensor(list(edges), dtype=torch.float32))
+        self.factor = None
         self.l1 = nn.Linear(nin, h1)
         self.ls = nn.Linear(n_scalars, h1, bias=False)
         self.l2 = nn.Linear(h1, self.nb * h2)
@@ -356,6 +394,16 @@ class Net(nn.Module):
             self.lins = nn.Linear(n_scalars, self.nb, bias=False)
             nn.init.zeros_(self.lin.weight)
             nn.init.zeros_(self.lins.weight)
+
+    def first_weight(self):
+        return self.l1.weight if self.factor is None else self.factor(self.l1.weight)
+
+    def coalesce(self):
+        """Adds the shared weights of --factor into the first layer's own and drops them."""
+        if self.factor is not None:
+            with torch.no_grad():
+                self.l1.weight.copy_(self.first_weight())
+            self.factor = None
 
     def bucket(self, sc):
         """Bucket of each position: the number of edges the total length is at or above (sc[:, 0] and sc[:, 1] are the lengths over 50); with
@@ -379,7 +427,8 @@ class Net(nn.Module):
     def forward(self, x, sc):
         bk_all = self.bucket(sc) if (self.nb > 1 or self.linear) else None
         sc = sc[:, :self.ns]
-        first = x.fast.first_layer(self.l1.weight, self.l1.bias, x) if isinstance(x, fastcells.Sparse) else self.l1(x)
+        weight = self.first_weight()
+        first = x.fast.first_layer(weight, self.l1.bias, x) if isinstance(x, fastcells.Sparse) else F.linear(x, weight, self.l1.bias)
         a1 = (first + self.ls(sc)).clamp(0, 1)
         if self.drop > 0 and self.training:                 # --dropout: only while training (validation, the export and the engine see all units)
             a1 = nn.functional.dropout(a1, self.drop, True)
@@ -457,6 +506,7 @@ def main():
     ap.add_argument("--tree-only", action="store_true",
                     help="from a data file that holds tree samples (`gen --leaf`), use only the tree samples, not the game's own positions (files without any are used whole)")
     ap.add_argument("--val-every", type=int, default=25, help="every this many games, one goes to validation")
+    ap.add_argument("--factor", default="", help="shared first-layer weights while training, added into the net at the end: a comma list of plane, body, line (see Factor)")
     ap.add_argument("--no-fast", action="store_true", help="build dense inputs in torch instead of using fastcells.c (same mathematics, several times slower)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--bands", default="",
@@ -549,6 +599,9 @@ def main():
     if a_.sealed:
         print(f"--sealed: every bucket is split by the snakes being in separate rooms or not; {(len(edges) + 1) * (2 if a_.contact else 1) * 2} buckets")
     net = Net(nin, a_.hidden, a_.hidden2, n_scalars, edges, a_.linear, a_.contact, a_.sealed, a_.lead, a_.dropout, a_.init_out).to(dev)
+    if a_.factor:
+        net.factor = Factor(a_.factor.split(","), planes_on, w, h, a_.hidden).to(dev)
+        print(f"--factor {a_.factor}: shared first-layer weights while training")
     opt = torch.optim.Adam(net.parameters(), lr=a_.lr)
     steps_per_epoch = max(1, (2 * len(tr_idx)) // a_.batch)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a_.lr, total_steps=a_.epochs * steps_per_epoch, pct_start=0.1)
@@ -623,6 +676,7 @@ def main():
         if res["net"][0] < best:
             best, best_state = res["net"][0], {k: v.detach().clone() for k, v in net.state_dict().items()}
     net.load_state_dict(best_state)
+    net.coalesce()
     report(validate(net), "validation, best epoch")
 
     # What the engine will do to the first layer (nn.rs `quantize`): round it to 16 bits with a scale that keeps the 2 * cells largest weights of
