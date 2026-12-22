@@ -43,6 +43,10 @@
 //!   `close` > 0: the snakes do not start from the standard squares but from two random squares (one square from the edge, like the standard ones)
 //!   with an even head distance of at most `close` (and at least 4), so that the fight starts at once instead of after a long walk.
 //!
+//! `teacher_eat_pct` (default 100): the eat reward in the teacher's search, in percent of the engine's. The teacher's score is a leaf eval plus the
+//! rewards for the eating on its line (some 6 to 13 territory cells for each), and the engine adds the same reward again when it searches with a net
+//! trained on such a score; 0 labels positions without it. The games themselves are played as always.
+//!
 //! bench-depth/nn/train.py reads these files.
 use std::io::Write;
 use std::time::Instant;
@@ -59,16 +63,18 @@ mod eng {
         v.iter().map(|&(x, y)| Point { x, y }).collect()
     }
 
-    fn cfg(depth: usize) -> AiConfig {
+    fn cfg(depth: usize, eat_pct: i32) -> AiConfig {
         let mut c = AiConfig::default();
+        c.scores.eat_reward = (c.scores.eat_reward as i64 * eat_pct as i64 / 100) as i32;
         c.max_depth = depth;
         c.runtime.threads = 1;
         c
     }
 
-    /// The move and the score of the search at `depth`.
-    pub fn decide(me: &[(i32, i32)], me_hp: i32, en: &[(i32, i32)], en_hp: i32, food: &[(i32, i32)], w: i32, h: i32, depth: usize) -> (Direction, i32) {
-        let c = cfg(depth);
+    /// The move and the score of the search at `depth`, with the eat reward at `eat_pct` percent (100 = the engine as it is).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide(me: &[(i32, i32)], me_hp: i32, en: &[(i32, i32)], en_hp: i32, food: &[(i32, i32)], w: i32, h: i32, depth: usize, eat_pct: i32) -> (Direction, i32) {
+        let c = cfg(depth, eat_pct);
         let m = AgentState { body: FastBody::from_points(points(me)), health: me_hp };
         let e = AgentState { body: FastBody::from_points(points(en)), health: en_hp };
         let d = decide_move(m, e, &points(food), w, h, &c);
@@ -185,7 +191,7 @@ fn leaf_line(
                 Some((_, chance)) => (step, i) == forced || rng.unit() < chance,
             };
             intents[i] = if let (false, Some((depth, _))) = (random, searched) {
-                eng::decide(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], &food, w, h, depth).0
+                eng::decide(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], &food, w, h, depth, 100).0
             } else if safe.is_empty() {
                 Direction::ALL[(rng.next() % 4) as usize]
             } else {
@@ -204,12 +210,16 @@ fn leaf_line(
 /// `scores` are the game's own searches at `depth` when it has them), and the territory. `asym` counts how often the two views' territories differ.
 #[allow(clippy::too_many_arguments)]
 fn sample(
-    turn: u32, w: i32, h: i32, bodies: &[Vec<(i32, i32)>], hp: &[i32], food: &[(i32, i32)], scores: Option<[i32; 2]>, depth: usize, teacher: usize, asym: &mut u64,
+    turn: u32, w: i32, h: i32, bodies: &[Vec<(i32, i32)>], hp: &[i32], food: &[(i32, i32)], scores: Option<[i32; 2]>, depth: usize, teacher: usize, teacher_eat: i32, asym: &mut u64,
 ) -> Vec<u8> {
     let evals = [0, 1].map(|i| eng::eval(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], food, w, h));
-    let search = |at: usize| [0, 1].map(|i| eng::decide(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], food, w, h, at).1);
-    let teach = if teacher > depth { search(teacher) } else { scores.unwrap_or_else(|| search(depth)) };
-    let scores = scores.unwrap_or(teach);
+    let search = |at: usize, eat: i32| [0, 1].map(|i| eng::decide(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], food, w, h, at, eat).1);
+    // With another eat reward the teacher is always a search of its own: the play scores carry the engine's reward.
+    let teach = match scores {
+        Some(s) if teacher <= depth && teacher_eat == 100 => s,
+        _ => search(teacher.max(depth), teacher_eat),
+    };
+    let scores = scores.unwrap_or_else(|| if teacher_eat == 100 { teach } else { search(depth, 100) });
     let (owner, ft0, ft1) = eng::territory(&bodies[0], hp[0], &bodies[1], hp[1], food, w, h);
     // The same territory from snake 1's side must be the mirror image (counts: how often it is not).
     let (back, bt1, bt0) = eng::territory(&bodies[1], hp[1], &bodies[0], hp[0], food, w, h);
@@ -263,8 +273,8 @@ fn record(
 }
 
 pub fn run(a: &[String]) {
-    if a.len() < 14 || a.len() > 18 {
-        eprintln!("usage: harness gen <seed0> <games> <w> <h> <max_turns> <depth> <teacher> <every> <explore_pct> <leaf> <max_secs> <out> [<leaf_dev> [<weak_depth> <weak_pct> [<close>]]]");
+    if a.len() < 14 || a.len() > 19 {
+        eprintln!("usage: harness gen <seed0> <games> <w> <h> <max_turns> <depth> <teacher> <every> <explore_pct> <leaf> <max_secs> <out> [<leaf_dev> [<weak_depth> <weak_pct> [<close> [<teacher_eat_pct>]]]]");
         std::process::exit(2);
     }
     let seed0: u32 = a[2].parse().unwrap();
@@ -281,6 +291,7 @@ pub fn run(a: &[String]) {
     let weak_depth: usize = a.get(15).map_or(0, |v| v.parse().unwrap());
     let weak_pct: f64 = a.get(16).map_or(0.0, |v| v.parse::<f64>().unwrap().clamp(0.0, 100.0) / 100.0);
     let close: i32 = a.get(17).map_or(0, |v| v.parse().unwrap());
+    let teacher_eat: i32 = a.get(18).map_or(100, |v| v.parse().unwrap());
     assert!(weak_depth == 0 || weak_depth < depth, "weak_depth must be below depth");
     assert!(close == 0 || (close >= 4 && w >= 4 && h >= 4), "close must be at least 4");
     let searched = (leaf_dev > 0.0).then_some((depth, leaf_dev));
@@ -312,9 +323,9 @@ pub fn run(a: &[String]) {
             let sampled = state.turn >= FIRST_SAMPLE_TURN && (state.turn + phase) % every == 0;
             for i in 0..2 {
                 let weak = weak_side == Some(i);
-                let (mv, mut score) = eng::decide(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], &food, w, h, if weak { weak_depth } else { depth });
+                let (mv, mut score) = eng::decide(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], &food, w, h, if weak { weak_depth } else { depth }, 100);
                 if weak && sampled {
-                    score = eng::decide(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], &food, w, h, depth).1;
+                    score = eng::decide(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], &food, w, h, depth, 100).1;
                 }
                 intents[i] = mv;
                 scores[i] = score;
@@ -326,7 +337,7 @@ pub fn run(a: &[String]) {
                 }
             }
             if sampled {
-                records.push((state.turn, sample(state.turn, w, h, &bodies, &hp, &food, Some(scores), depth, teacher, &mut asym)));
+                records.push((state.turn, sample(state.turn, w, h, &bodies, &hp, &food, Some(scores), depth, teacher, teacher_eat, &mut asym)));
                 if leaf > 0.0 {
                     let count = leaf as u32 + (leaf_rng.unit() < leaf.fract()) as u32;
                     for _ in 0..count {
@@ -334,7 +345,7 @@ pub fn run(a: &[String]) {
                         let lfood: Vec<(i32, i32)> = s.board.food.iter().map(|p| (p.x, p.y)).collect();
                         let lbodies: Vec<Vec<(i32, i32)>> = s.board.snakes.iter().map(|x| x.body.iter().map(|p| (p.x, p.y)).collect()).collect();
                         let lhp: Vec<i32> = s.board.snakes.iter().map(|x| x.health).collect();
-                        leaves.push((s.turn, sample(s.turn, w, h, &lbodies, &lhp, &lfood, None, depth, teacher, &mut asym)));
+                        leaves.push((s.turn, sample(s.turn, w, h, &lbodies, &lhp, &lfood, None, depth, teacher, teacher_eat, &mut asym)));
                     }
                 }
             }

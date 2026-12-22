@@ -26,6 +26,7 @@ def main():
     p.add_argument("--weak-depth", type=int, default=0, help="> 0: in --weak-pct percent of the games one snake (chosen at random) searches only to this depth, so the game is a mismatch (the records are as always; see datagen.rs)")
     p.add_argument("--weak-pct", type=float, default=50.0, help="with --weak-depth: percent of the games that have a weak snake")
     p.add_argument("--close", type=int, default=0, help=">= 4: the snakes start on random squares with an even head distance of 4 to this, instead of the standard start")
+    p.add_argument("--teacher-eat", type=int, default=100, help="eat reward in the teacher's search, percent of the engine's (0 = labels without it; see datagen.rs)")
     p.add_argument("--minutes", type=int, default=20)
     p.add_argument("--max-turns", type=int, default=1500)
     p.add_argument("--max-games", type=int, default=10_000_000)
@@ -47,7 +48,7 @@ def main():
         if os.path.exists(raw):
             os.remove(raw)
         cmd = [BIN, "gen", str(seed_base + k * SEED_STRIDE), str(a.max_games), w, h, str(a.max_turns), str(a.depth), str(a.teacher),
-               str(a.every), str(a.explore), str(a.leaf), str(a.minutes * 60), raw, str(a.leaf_dev), str(a.weak_depth), str(a.weak_pct), str(a.close)]
+               str(a.every), str(a.explore), str(a.leaf), str(a.minutes * 60), raw, str(a.leaf_dev), str(a.weak_depth), str(a.weak_pct), str(a.close), str(a.teacher_eat)]
         procs.append((subprocess.Popen(cmd), raw))
     bad = 0
     for proc, raw in procs:
