@@ -1,0 +1,62 @@
+# Scores nets on a yardstick (bench-depth/nn/score.py): an nn-data run with a deeper teacher that no net is trained on. Minutes instead of a bench.
+#   gh workflow run nn-score.yml -R <repo> -f data=yard -f nets="t5it2all t5c t5b_sh2"
+# A net is a committed folder bench-depth/nn/weights/<tag>/, or one that an nn-exp run of that name made. The first one is the reference.
+name: nn-score
+run-name: score ${{ inputs.data }} | ${{ inputs.nets }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      data:
+        description: "The yardstick: names from datasets.txt or from nn-data runs, or run ids"
+        default: "yard"
+      nets:
+        description: "Net tags, separated by spaces; the first is the reference"
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  score:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        board: ["11x11", "16x9"]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NETS: ${{ inputs.nets }}
+      DATA: ${{ inputs.data }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install
+        run: pip install --break-system-packages numpy torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+      - name: Download the yardstick
+        run: |
+          ids=$(python3 bench-depth/nn/resolve_data.py --repo "$GITHUB_REPOSITORY" --aliases bench-depth/nn/datasets.txt "$DATA")
+          for id in $ids; do
+            gh run download "$id" -R "$GITHUB_REPOSITORY" -p "data-*" -D "yard_data/$id"
+          done
+      - name: Collect the nets
+        run: |
+          gh run list -R "$GITHUB_REPOSITORY" -w nn-exp.yml -L 300 --json databaseId,displayTitle > runs.json
+          : > nets.txt
+          for tag in $NETS; do
+            case "$tag" in *[!A-Za-z0-9_]*) echo "bad tag $tag"; exit 1;; esac
+            file="bench-depth/nn/weights/$tag/nn_${{ matrix.board }}.bin"
+            if [ ! -f "$file" ]; then
+              id=$(jq -r --arg p "exp $tag |" '[.[] | select(.displayTitle | startswith($p))][0].databaseId // empty' runs.json)
+              file="nets/$tag/nn_${{ matrix.board }}.bin"
+              if [ -z "$id" ] || ! gh run download "$id" -R "$GITHUB_REPOSITORY" -n "weights-$tag-${{ matrix.board }}" -D "nets/$tag"; then
+                echo "::warning::no ${{ matrix.board }} net called $tag, skipped"; continue
+              fi
+            fi
+            printf -- '--net\n%s=%s\n' "$tag" "$file" >> nets.txt
+          done
+      - name: Score
+        run: |
+          mapfile -t args < nets.txt
+          python3 bench-depth/nn/score.py --data yard_data --board "${{ matrix.board }}" "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
