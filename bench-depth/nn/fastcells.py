@@ -38,7 +38,7 @@ class Sparse:
 class Fast:
     def __init__(self, lib, records, w, h, groups_planes):
         """`records` are train.py's packed records (a structured array; its `cells` field is read in place)."""
-        self.lib, self.records, self.n = lib, records, w * h
+        self.lib, self.records, self.n, self.w, self.h = lib, records, w * h, w, h
         self.stride = records.dtype.itemsize
         self.cells = records.ctypes.data + records.dtype.fields["cells"][1]
         self.off = np.full(18, -1, np.int32)
@@ -62,9 +62,9 @@ class Fast:
         cuts = [size * i // PARTS for i in range(PARTS + 1)]
         list(self.pool.map(lambda i: work(i, cuts[i], cuts[i + 1]), range(PARTS)))
 
-    def features(self, rows, p, flip):
+    def features(self, rows, p, flip, canon=False):
         """The inputs of the records `rows` from the view `p` (0 or 1 per position), mirrored by `flip`; and per position my and the enemy's
-        territory cells and head cells."""
+        territory cells and head cells. With `canon` each board is then mirrored so that my head is in the low-left quarter."""
         rows = np.ascontiguousarray(rows, np.int64)
         p = np.ascontiguousarray(p, np.int64)
         size, cap = len(rows), 2 * self.n
@@ -73,7 +73,8 @@ class Fast:
         info = np.empty((size, 4), np.int32)
         self.each_part(size, lambda i, b0, b1: self.lib.features(
             POINTER(self.cells), I64(self.stride), pointer(rows), pointer(p), I64(b0), I64(b1), I64(self.n), pointer(self.perm), I64(flip),
-            pointer(self.off), pointer(idx), pointer(length), pointer(info)))
+            pointer(self.off), pointer(idx), pointer(length), pointer(info),
+            I64(canon), I64(self.w), I64(self.h)))
         return Sparse(idx, length, self), info
 
     def first_layer(self, weight, bias, x):

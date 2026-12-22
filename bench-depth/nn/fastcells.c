@@ -15,7 +15,8 @@
  * off[plane] is where that plane's inputs start (-1: plane switched off); planes as in train.py `build`.
  * info[4b..]: my territory cells, the enemy's, my head's cell, the enemy's head's cell (0 if it is not there). */
 void features(const uint8_t *cells, int64_t stride, const int64_t *rows, const int64_t *p, int64_t b0, int64_t b1, int64_t n,
-              const int32_t *perm, int64_t variant, const int32_t *off, int32_t *idx, int32_t *len, int32_t *info) {
+              const int32_t *perm, int64_t variant, const int32_t *off, int32_t *idx, int32_t *len, int32_t *info,
+              int64_t canon, int64_t w, int64_t h) {
     int32_t what[2][16], land[2][4];
     for (int me = 0; me < 2; me++) {
         for (int code = 0; code < 16; code++) {
@@ -27,10 +28,22 @@ void features(const uint8_t *cells, int64_t stride, const int64_t *rows, const i
         }
         for (int t = 0; t < 4; t++) land[me][t] = t == 0 || t == 3 ? -1 : off[(t - 1) == me ? 15 : 16];
     }
-    const int32_t *source = perm + variant * n;
+    /* source[k]: the flip `variant`, then the mirror k (variants 0..3 are the plain mirrors). place: where the flip puts a cell. */
+    int32_t source_of[4][n], place[n];
+    for (int k = 0; k < 4; k++)
+        for (int64_t i = 0; i < n; i++) source_of[k][i] = perm[variant * n + perm[k * n + i]];
+    for (int64_t i = 0; i < n; i++) place[source_of[0][i]] = (int32_t)i;
     for (int64_t b = b0; b < b1; b++) {
         const uint8_t *c = cells + rows[b] * stride;
         int me = (int)p[b];
+        const int32_t *source = source_of[0];
+        if (canon)          /* my head to the low-left quarter, as train.py `build` and nn.rs do */
+            for (int64_t i = 0; i < n; i++)
+                if ((c[i] & 15) == 2 + me) {
+                    int64_t x = place[i] % w, y = place[i] / w;
+                    source = source_of[(2 * x > w - 1) + 2 * (2 * y > h - 1)];
+                    break;
+                }
         int32_t *out = idx + b * 2 * n;
         int32_t m = 0, mine = 0, theirs = 0, head_me = 0, head_en = 0;
         for (int64_t i = 0; i < n; i++) {

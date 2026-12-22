@@ -24,6 +24,9 @@
 //! them, m = 2 for a contact distance, 4 with the lead split, and 2 more for the sealed split), then with bands an i16 limit T (see `Bands`), and then
 //! b1[h1], scalar_w[scalars][h1], w1[feature][h1 + lw], (linear only: lin_s[scalars][nb]), b2[nb][h2], w2[nb][h1][h2], w3[nb][h2], b3[nb]
 //! with lw = nb when linear (the extra columns of w1 are the linear path: one per bucket, rounded with the same scale) and 0 otherwise.
+//! Flag bit 11 (`--canon` in train.py): the net saw every position mirrored so that `me`'s head is in the low-left quarter of the board (the
+//! middle row or column is not mirrored). The first layer's table is then built four times, once per mirroring, and the head picks the copy:
+//! no extra work per position, only memory.
 //! The bucket of a position is the number of edges that the total length of the two snakes is at or above; with a contact distance it is twice
 //! that, plus one when the heads are at most that many steps apart (with the lead split: four times that, plus 0 when the heads are not that close,
 //! else 1, 2 or 3 as the snake is shorter than, as long as, or longer than the other); with the sealed split, twice that again, plus one when the two snakes are in
@@ -127,6 +130,8 @@ struct Net {
     eval_per_logit: f32,
     b1: Vec<f32>,
     scalar_w: Vec<f32>,
+    /// `--canon` nets: `w1` holds four copies of this many rows, one per mirroring (bit 0 left-right, bit 1 up-down); 0 for a net without.
+    mirror_rows: usize,
     /// The first layer's weights, [feature][h1 + lw], rounded to i16: weight = value / w1_scale.
     w1: Aligned<i16>,
     w1_scale: f32,
@@ -210,7 +215,7 @@ fn parse(bytes: &[u8]) -> Net {
         linear = flags & 1 != 0;
         sealed = flags & 0x8000 != 0;
         lead = flags & 0x1000 != 0;
-        contact = ((flags & 0x0FFF) >> 1) as i32;
+        contact = ((flags & 0x07FF) >> 1) as i32;
         let n_edges = nb / ((if contact > 0 { if lead { 4 } else { 2 } } else { 1 }) * (if sealed { 2 } else { 1 })) - 1;
         edges = (0..n_edges).map(|i| u16_at(24 + 2 * i) as i32).collect();
         at = 24 + 2 * n_edges;
@@ -230,21 +235,44 @@ fn parse(bytes: &[u8]) -> Net {
     let scalar_w = take(scalars * h1);
     let w1_f32 = take(inputs * (h1 + lw));
     let (w1, w1_scale) = quantize(&w1_f32, h1 + lw, 2 * (w * h));
-    let (mut w1, tile_base, tile_groups) = with_tiles(w1, h1 + lw, &rank, w * h);
-    let bands = if has_bands {
-        let (rows, bands) = with_bands(w1, h1 + lw, &rank, w, h, flags & 0x2000 != 0, band_limit);
-        w1 = rows;
-        Some(bands)
-    } else {
-        None
-    };
+    // Everything that is built from the rows (tiles, band differences) is built once per mirroring.
+    let canon = flags & 0x0800 != 0;
+    let (mut tables, mut tile_base, mut tile_groups, mut bands) = (Vec::new(), 0, 0, None);
+    for mirror in 0..if canon { 4 } else { 1 } {
+        let plain = if mirror == 0 { w1.clone() } else { mirrored(&w1, h1 + lw, w, h, mirror) };
+        let (mut rows, base, groups) = with_tiles(plain, h1 + lw, &rank, w * h);
+        if has_bands {
+            let (more, b) = with_bands(rows, h1 + lw, &rank, w, h, flags & 0x2000 != 0, band_limit);
+            rows = more;
+            bands = Some(b);
+        }
+        (tile_base, tile_groups) = (base, groups);
+        tables.extend(rows);
+    }
+    let mirror_rows = if canon { tables.len() / (4 * (h1 + lw)) } else { 0 };
+    let w1 = tables;
     let lin_s = take(if linear { scalars * nb } else { 0 });
     let b2 = take(nb * h2);
     let w2 = take(nb * h2 * h1);
     let w3 = take(nb * h2);
     let b3 = take(nb);
     assert_eq!(at, bytes.len(), "net file has the wrong size");
-    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, nb, edges, contact, sealed, lead, lw, bands, lin_s, rank, eval_per_logit, b1, scalar_w, w1: Aligned::new(w1), w1_scale, tile_base, tile_groups, w2: Aligned::new(w2), b2, w3, b3 }
+    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, nb, edges, contact, sealed, lead, lw, bands, lin_s, rank, eval_per_logit, b1, scalar_w, mirror_rows, w1: Aligned::new(w1), w1_scale, tile_base, tile_groups, w2: Aligned::new(w2), b2, w3, b3 }
+}
+
+/// The rows of the first layer as they are read when the board is mirrored (`mirror` bit 0 left-right, bit 1 up-down): the row of a plane's cell
+/// is the net's row for the same plane at the mirrored cell.
+fn mirrored(w1: &[i16], stride: usize, w: usize, h: usize, mirror: usize) -> Vec<i16> {
+    let n = w * h;
+    let mut out = vec![0i16; w1.len()];
+    for (f, row) in out.chunks_exact_mut(stride).enumerate() {
+        let (plane, cell) = (f / n, f % n);
+        let (x, y) = (cell % w, cell / w);
+        let x = if mirror & 1 != 0 { w - 1 - x } else { x };
+        let y = if mirror & 2 != 0 { h - 1 - y } else { y };
+        row.copy_from_slice(&w1[(plane * n + y * w + x) * stride..][..stride]);
+    }
+    out
 }
 
 /// Appends the territory tiles to the first layer's rows. A territory plane (mine, theirs) is looked at 4 cells at a time: for every group of 4
@@ -522,9 +550,16 @@ impl Net {
             }
         }
         let mut rows = [MaybeUninit::<i16>::uninit(); MAX_H1 + MAX_NB];
+        let table = if self.mirror_rows == 0 {
+            &self.w1[..]
+        } else {
+            let head = me.body.head();
+            let mirror = (2 * head.x > self.w - 1) as usize | ((2 * head.y > self.h - 1) as usize) << 1;
+            &self.w1[mirror * self.mirror_rows * stride..][..self.mirror_rows * stride]
+        };
         // SAFETY: feats[..nf] were written by `add` and `add_feature`; sum_rows writes every element of rows[..stride].
         let rows = unsafe {
-            sum_rows(&self.w1, init(&feats, nf), stride, &mut rows[..stride]);
+            sum_rows(table, init(&feats, nf), stride, &mut rows[..stride]);
             init(&rows, stride)
         };
 
