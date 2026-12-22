@@ -38,6 +38,13 @@ N_SCALARS_2 = 16
 UNIT_SCALE = 65300.0                    # 20 territory cells (the eval's unit is 3265)
 BODY_EDGES = [2, 3, 5, 8, 13]           # ttl 1 | 2 | 3-4 | 5-7 | 8-12 | 13+
 GROUP_PLANES = {1: [0, 1], 2: list(range(2, 14)), 4: [14], 8: [15, 16]}
+# --near R: the (2R+1) x (2R+1) cells around my head and around the enemy's, as inputs of their own, numbered by their place relative to that head.
+# What is in such a cell: 0-5 my body by its bucket, 6-11 the enemy's, 12 food, 13 the other head, 14 off the board. nn.rs builds the same list.
+NEAR_CLASSES = 15
+
+
+def near_inputs(near):
+    return 2 * NEAR_CLASSES * (2 * near + 1) ** 2 if near else 0
 MAGIC = b"SNN1"                         # one set of dense layers, no linear path
 MAGIC2 = b"SNN2"                        # output buckets and/or the linear path (see nn.rs for the layout)
 
@@ -308,6 +315,24 @@ def dense_numbers(p0, f, my_len, en_len, my_t, en_t, n):
     ], 1)
 
 
+def build_near(planes, near, w, h):
+    """The --near inputs (B, near_inputs(near)) from the planes of `build`: first the window around my head, then the one around the enemy's, each
+    class by class, the cells of a window row by row from the lower left."""
+    B, side_len = planes[0].shape[0], 2 * near + 1
+    offsets = torch.arange(side_len, device=planes[0].device)
+    out = []
+    for head, other in ((planes[0], planes[1]), (planes[1], planes[0])):
+        maps = torch.stack(planes[2:15] + [other], 1).float().view(B, NEAR_CLASSES - 1, h, w)
+        maps = F.pad(maps, (near, near, near, near))
+        wall = F.pad(maps.new_zeros(B, 1, h, w), (near, near, near, near), value=1.0)
+        maps = torch.cat([maps, wall], 1).flatten(2)                               # (B, classes, padded cells)
+        at = head.int().argmax(1)
+        window = ((at // w)[:, None, None] + offsets[None, :, None]) * (w + 2 * near) + (at % w)[:, None, None] + offsets[None, None, :]
+        seen = maps.gather(2, window.reshape(B, 1, -1).expand(-1, NEAR_CLASSES, -1))
+        out.append(seen.reshape(B, -1) * head.any(1)[:, None])
+    return torch.cat(out, 1)
+
+
 def build_sparse(fast, rows, p, f, flip, w, h, with_dist=False, canon=False):
     """What `build` gives for the records `rows` of the default recipe, with x as the list of active inputs (fastcells.py)."""
     x, info = fast.features(rows, p.numpy(), flip, canon)
@@ -329,7 +354,7 @@ def mirror_tables(w, h, device="cpu"):
     return torch.stack([grid, grid.flip(1), grid.flip(0), grid.flip(0, 1)]).reshape(4, -1)
 
 
-def build(cells, p, f, flip, w, h, groups, planes_on, n_scalars=N_SCALARS, with_dist=False, bands=None, canon=False):
+def build(cells, p, f, flip, w, h, groups, planes_on, n_scalars=N_SCALARS, with_dist=False, bands=None, canon=False, near=0):
     """Input planes and scalars for a batch. `cells` is (B, N) int; `p` (B,) is 0 when snake 0 is "me", 1 otherwise; `f` holds the header columns."""
     B = cells.shape[0]
     n = w * h
@@ -375,6 +400,8 @@ def build(cells, p, f, flip, w, h, groups, planes_on, n_scalars=N_SCALARS, with_
     else:
         planes += [content == 1, own, ene]
     x = torch.stack(planes, 1)[:, planes_on].float().reshape(B, -1)
+    if near:
+        x = torch.cat([x, build_near(planes, near, w, h)], 1)
     my_t = (terr == me_id).sum(1).float()
     en_t = (terr == en_id).sum(1).float()
     sc = dense_numbers(p0, f, my_len, en_len, my_t, en_t, n)
@@ -463,7 +490,11 @@ class Net(nn.Module):
             nn.init.zeros_(self.lins.weight)
 
     def first_weight(self):
-        return self.l1.weight if self.factor is None else self.factor(self.l1.weight)
+        if self.factor is None:
+            return self.l1.weight
+        board = len(self.factor.planes) * self.factor.w * self.factor.h      # the --near columns come after the board's and have no shared weights
+        weight = self.l1.weight
+        return torch.cat([self.factor(weight[:, :board]), weight[:, board:]], 1)
 
     def coalesce(self):
         """Adds the shared weights of --factor into the first layer's own and drops them."""
@@ -524,7 +555,7 @@ def read_net(path):
         at += 4
     canon = bool(flags & 0x0800)
     assert magic in (MAGIC, MAGIC2) and not flags & (1 | 0x4000 | 0x1000 | 0x8000), f"{path}: only a net without --linear, --bands, --lead and --sealed can be continued"
-    contact = (flags & 0x07FF) >> 1
+    contact, near = (flags & 0x00FF) >> 1, (flags >> 8) & 7
     edges = list(struct.unpack_from(f"<{nb // (2 if contact else 1) - 1}H", raw, at))
     at += 2 * len(edges)
     planes = len(enabled_planes(groups))
@@ -536,10 +567,10 @@ def read_net(path):
         at += 4 * count
         return out.copy()
 
-    net = {"canon": canon, "board": (w, h), "h1": h1, "h2": h2, "groups": groups, "scalars": scalars, "contact": contact, "edges": edges, "a_eval": 1.0 / per_logit}
+    net = {"canon": canon, "board": (w, h), "h1": h1, "h2": h2, "groups": groups, "scalars": scalars, "contact": contact, "near": near, "edges": edges, "a_eval": 1.0 / per_logit}
     net["l1.bias"] = take(h1)
     net["ls.weight"] = take(scalars, h1).T
-    net["l1.weight"] = take(planes * w * h, h1).T
+    net["l1.weight"] = take(planes * w * h + near_inputs(near), h1).T
     net["l2.bias"] = take(nb * h2)
     net["l2.weight"] = take(nb, h1, h2).transpose(0, 2, 1).reshape(nb * h2, h1)
     net["l3.weight"] = take(nb, h2)
@@ -616,6 +647,7 @@ def main():
     ap.add_argument("--keep", default="best", choices=["best", "last"], help="which epoch's net to write: the one with the lowest validation log-loss against the game result (which is not what the training aims at: that is mostly the softened teacher), or the last one")
     ap.add_argument("--factor", default="", help="shared first-layer weights while training, added into the net at the end: a comma list of plane, body, line (see Factor)")
     ap.add_argument("--no-fast", action="store_true", help="build dense inputs in torch instead of using fastcells.c (same mathematics, several times slower)")
+    ap.add_argument("--near", type=int, default=0, help="R > 0: the (2R+1) x (2R+1) cells around each head are inputs of their own too, numbered by where they are relative to the head, so that what lies next to a head is learned once and not once per square of the board (1 to 5; costs a little time per evaluation)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--bands", default="",
                     help="territory cells near the border (margin:T) or far from their owner (dist:T) get planes of their own, at no extra cost per cell (see parse_bands)")
@@ -648,7 +680,8 @@ def main():
     assert len(originals) == len(va_idx)
     bands = parse_bands(a_.bands)
     planes_on = enabled_planes(a_.groups, bands)
-    nin = len(planes_on) * n
+    assert 0 <= a_.near <= 5, "--near is 0 (off) to 5"
+    nin = len(planes_on) * n + near_inputs(a_.near)
     n_scalars = N_SCALARS_2 if a_.features == 2 else N_SCALARS
     can_transpose = w == h
     sealed_all = None
@@ -663,7 +696,7 @@ def main():
 
     fast = None
     if not a_.no_fast and dev == "cpu" and not a_.linear and not bands and a_.features == 1 and a_.hidden % 8 == 0:
-        fast = fastcells.load(a, w, h, planes_on)
+        fast = fastcells.load(a, w, h, planes_on, a_.near)
     print(f"inputs: {'lists of active cells (fastcells.c)' if fast else 'dense, in torch'}")
 
     def batch(idx, p, flip):
@@ -672,7 +705,7 @@ def main():
         if fast:
             x, sc = build_sparse(fast, idx, p, f, flip, w, h, a_.contact > 0, a_.canon)
         else:
-            x, sc = build(unpack_cells(cells[idx_t], f["len0"], f["len1"]), p, f, flip, w, h, a_.groups, planes_on, n_scalars, a_.contact > 0, bands, a_.canon)
+            x, sc = build(unpack_cells(cells[idx_t], f["len0"], f["len1"]), p, f, flip, w, h, a_.groups, planes_on, n_scalars, a_.contact > 0, bands, a_.canon, a_.near)
         if a_.sealed:
             sc = torch.cat([sc, sealed_all[idx_t][:, None].float()], 1)       # only the bucket choice reads this last column
         p0 = p == 0
@@ -707,6 +740,9 @@ def main():
         a_.features = 2 if start["scalars"] == N_SCALARS_2 else 1
         assert start["canon"] == a_.canon, "--init: a net trained with --canon needs --canon here, and one trained without must not have it"
         assert enabled_planes(a_.groups) == planes_on and a_.features == (2 if n_scalars == N_SCALARS_2 else 1), "--init: give the same --groups and --features as the net has"
+        assert start["near"] in (0, a_.near), f"--init: that net was trained with --near {start['near']}"
+        if start["near"] != a_.near:
+            start["l1.weight"] = np.concatenate([start["l1.weight"], np.zeros((start["h1"], near_inputs(a_.near)), "<f4")], 1)
         edges, a_eval = start["edges"], start["a_eval"]          # its output is a correction on the hand eval at its own scale
         a_.buckets = len(edges) + 1
         print(f"--init {a_.init}: continuing that net; logit per eval unit {a_eval:.3g}, lengths cut at {edges}")
@@ -816,7 +852,7 @@ def main():
     # a unit from overflowing. Large weights mean a coarse scale and so a noisier net.
     with torch.no_grad():
         w1 = first_layer(net).abs().cpu().double()
-        bound = w1.topk(min(2 * n, w1.shape[1]), dim=1).values.sum(1).max().clamp(min=1e-6)
+        bound = w1.topk(min(2 * n + near_inputs(a_.near) // NEAR_CLASSES, w1.shape[1]), dim=1).values.sum(1).max().clamp(min=1e-6)
         scale = min(32000.0 / float(bound), 4096.0)
         g = (net.l2.weight.view(net.nb, net.h2, -1).abs() * net.l3.weight.abs()[:, :, None]).sum(1).cpu().double().max(0).values    # the worst bucket
         noise = float(((g * math.sqrt(1 / 12) * math.sqrt(n) / scale) ** 2).sum().sqrt())
@@ -835,11 +871,11 @@ def export(net, args, w, h, nin, a_eval, originals, va_idx, dev, batch, w1_scale
     nb, h1, h2 = net.nb, args.hidden, args.hidden2
     with open(path, "wb") as f:
         bands = parse_bands(args.bands)
-        new = nb > 1 or net.linear or bool(bands) or args.canon
+        new = nb > 1 or net.linear or bool(bands) or args.canon or args.near > 0
         f.write(struct.pack("<4sHHHHHHf", MAGIC2 if new else MAGIC, w, h, h1, h2, args.groups, N_SCALARS_2 if args.features == 2 else N_SCALARS, 1.0 / a_eval))
         if new:
-            flags = int(net.linear) + 2 * net.contact + (0x0800 if args.canon else 0) + (0x1000 if net.lead else 0) + (0x8000 if net.sealed else 0) + (0x4000 + (0x2000 if bands[0] == "dist" else 0) if bands else 0)
-            f.write(struct.pack("<HH", nb, flags))          # flags: bit 0 the linear path, bit 15 the sealed split, bit 14 the territory bands (bit 13: dist, else margin), bit 11 --canon, the rest the contact distance
+            flags = int(net.linear) + 2 * net.contact + (args.near << 8) + (0x0800 if args.canon else 0) + (0x1000 if net.lead else 0) + (0x8000 if net.sealed else 0) + (0x4000 + (0x2000 if bands[0] == "dist" else 0) if bands else 0)
+            f.write(struct.pack("<HH", nb, flags))          # flags: bit 0 the linear path, bit 15 the sealed split, bit 14 the territory bands (bit 13: dist, else margin), bit 11 --canon, bits 8-10 --near, bits 1-7 the contact distance
             f.write(struct.pack(f"<{net.edges.numel()}H", *[int(e) for e in net.edges.tolist()]))
             if bands:
                 f.write(struct.pack("<h", bands[1]))
@@ -883,7 +919,7 @@ def export(net, args, w, h, nin, a_eval, originals, va_idx, dev, batch, w1_scale
             for i, rec in enumerate(at):
                 f.write(struct.pack("<Bf", pv, float(out[pv][i])))
                 f.write(originals[rec: rec + 1].tobytes())
-    json.dump({"board": f"{w}x{h}", "canon": args.canon, "buckets": nb, "contact": net.contact, "lead": net.lead, "sealed": net.sealed, "bands": args.bands, "linear": net.linear, "hidden": args.hidden, "hidden2": args.hidden2, "groups": args.groups, "features": args.features, "eval_per_logit": 1.0 / a_eval,
+    json.dump({"board": f"{w}x{h}", "canon": args.canon, "near": args.near, "buckets": nb, "contact": net.contact, "lead": net.lead, "sealed": net.sealed, "bands": args.bands, "linear": net.linear, "hidden": args.hidden, "hidden2": args.hidden2, "groups": args.groups, "features": args.features, "eval_per_logit": 1.0 / a_eval,
                "test_positions": int(len(pick))}, open(f"{args.out}/nn_{w}x{h}.json", "w"))
 
 

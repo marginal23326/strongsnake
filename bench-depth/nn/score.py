@@ -21,7 +21,7 @@ def outputs(path, a, cells, w, h, chunk=20000):
     start = T.read_net(path)
     assert start["board"] == (w, h), f"{path} is a net for {start['board']}"
     planes = T.enabled_planes(start["groups"])
-    net = T.Net(len(planes) * w * h, start["h1"], start["h2"], start["scalars"], start["edges"], False, start["contact"])
+    net = T.Net(len(planes) * w * h + T.near_inputs(start["near"]), start["h1"], start["h2"], start["scalars"], start["edges"], False, start["contact"])
     with torch.no_grad():
         for key, value in start.items():
             if "." in key:
@@ -35,7 +35,7 @@ def outputs(path, a, cells, w, h, chunk=20000):
             dense = T.unpack_cells(cells[s: s + len(idx)], f["len0"], f["len1"])
             for pv in (0, 1):
                 p = torch.full((len(idx),), pv, dtype=torch.long)
-                x, sc = T.build(dense, p, f, 0, w, h, start["groups"], planes, start["scalars"], start["contact"] > 0, None, start["canon"])
+                x, sc = T.build(dense, p, f, 0, w, h, start["groups"], planes, start["scalars"], start["contact"] > 0, None, start["canon"], start["near"])
                 ev = f["e1" if pv else "e0"].double().clamp(-1e6, 1e6)
                 out[pv, s: s + len(idx)] = ev + net(x, sc).double() / start["a_eval"]
     return out

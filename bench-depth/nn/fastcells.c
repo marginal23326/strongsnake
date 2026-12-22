@@ -5,7 +5,7 @@
  * (forward) and the addition of the output's gradient to those rows (backward), as NNUE trainers do it. The same mathematics, so the same net up
  * to float rounding.
  *
- * Every function works on the positions [b0, b1) only, so the caller can run parts on threads. A position's list is idx[b * 2n ...], len[b] long.
+ * Every function works on the positions [b0, b1) only, so the caller can run parts on threads. A position's list is idx[b * cap ...], len[b] long.
  */
 #include <stdint.h>
 #include <string.h>
@@ -16,7 +16,7 @@
  * info[4b..]: my territory cells, the enemy's, my head's cell, the enemy's head's cell (0 if it is not there). */
 void features(const uint8_t *cells, int64_t stride, const int64_t *rows, const int64_t *p, int64_t b0, int64_t b1, int64_t n,
               const int32_t *perm, int64_t variant, const int32_t *off, int32_t *idx, int32_t *len, int32_t *info,
-              int64_t canon, int64_t w, int64_t h) {
+              int64_t canon, int64_t w, int64_t h, int64_t cap, int64_t near, int64_t near_base) {
     int32_t what[2][16], land[2][4];
     for (int me = 0; me < 2; me++) {
         for (int code = 0; code < 16; code++) {
@@ -44,8 +44,8 @@ void features(const uint8_t *cells, int64_t stride, const int64_t *rows, const i
                     source = source_of[(2 * x > w - 1) + 2 * (2 * y > h - 1)];
                     break;
                 }
-        int32_t *out = idx + b * 2 * n;
-        int32_t m = 0, mine = 0, theirs = 0, head_me = 0, head_en = 0;
+        int32_t *out = idx + b * cap;
+        int32_t m = 0, mine = 0, theirs = 0, head_me = -1, head_en = -1;
         for (int64_t i = 0; i < n; i++) {
             int v = c[source[i]];
             if (!v) continue;
@@ -61,11 +61,30 @@ void features(const uint8_t *cells, int64_t stride, const int64_t *rows, const i
                 if (land[me][terr] >= 0) out[m++] = land[me][terr] + (int32_t)i;
             }
         }
+        if (near) {     /* the windows around the two heads, as train.py `build_near` */
+            int64_t side_len = 2 * near + 1;
+            for (int side = 0; side < 2; side++) {
+                int32_t head = side ? head_en : head_me;
+                if (head < 0) continue;
+                for (int64_t dy = -near; dy <= near; dy++)
+                    for (int64_t dx = -near; dx <= near; dx++) {
+                        int64_t x = head % w + dx, y = head / w + dy, cls = -1;
+                        if (x < 0 || y < 0 || x >= w || y >= h) cls = 14;
+                        else {
+                            int code = c[source[y * w + x]] & 15;
+                            if (code == 1) cls = 12;
+                            else if (code == 2 || code == 3) cls = (code - 2 != me) == !side ? 13 : -1;      /* the other head */
+                            else if (code >= 4) cls = ((code - 4) / 6 == me ? 0 : 6) + (code - 4) % 6;
+                        }
+                        if (cls >= 0) out[m++] = (int32_t)(near_base + (side * 15 + cls) * side_len * side_len + (dy + near) * side_len + dx + near);
+                    }
+            }
+        }
         len[b] = m;
         info[4 * b] = mine;
         info[4 * b + 1] = theirs;
-        info[4 * b + 2] = head_me;
-        info[4 * b + 3] = head_en;
+        info[4 * b + 2] = head_me < 0 ? 0 : head_me;
+        info[4 * b + 3] = head_en < 0 ? 0 : head_en;
     }
 }
 

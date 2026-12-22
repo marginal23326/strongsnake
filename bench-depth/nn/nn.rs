@@ -20,13 +20,15 @@
 //! b1[h1], scalar_w[scalars][h1], w1[feature][h1], b2[h2], w2[h1][h2], w3[h2], b3.
 //!
 //! `SNN2` is the same header followed by u16 buckets (nb), u16 flags (bit 0: linear path; bit 15: sealed split; bit 14: territory bands, with
-//! bit 13 set for the `dist` rule and clear for `margin`; bit 12: lead split; the rest: contact distance, 0 = none) and the u16 edges (nb / m - 1 of
+//! bit 13 set for the `dist` rule and clear for `margin`; bit 12: lead split; bits 8-10: the window radius R of `--near`; bits 1-7: contact distance, 0 = none) and the u16 edges (nb / m - 1 of
 //! them, m = 2 for a contact distance, 4 with the lead split, and 2 more for the sealed split), then with bands an i16 limit T (see `Bands`), and then
 //! b1[h1], scalar_w[scalars][h1], w1[feature][h1 + lw], (linear only: lin_s[scalars][nb]), b2[nb][h2], w2[nb][h1][h2], w3[nb][h2], b3[nb]
 //! with lw = nb when linear (the extra columns of w1 are the linear path: one per bucket, rounded with the same scale) and 0 otherwise.
 //! Flag bit 11 (`--canon` in train.py): the net saw every position mirrored so that `me`'s head is in the low-left quarter of the board (the
 //! middle row or column is not mirrored). The first layer's table is then built four times, once per mirroring, and the head picks the copy:
 //! no extra work per position, only memory.
+//! With `--near R` the (2R+1) x (2R+1) cells around each head are inputs too, numbered by their place relative to that head; their rows of w1 come
+//! after the board's. The cells off the board are summed into one row per head square when the net is loaded.
 //! The bucket of a position is the number of edges that the total length of the two snakes is at or above; with a contact distance it is twice
 //! that, plus one when the heads are at most that many steps apart (with the lead split: four times that, plus 0 when the heads are not that close,
 //! else 1, 2 or 3 as the snake is shorter than, as long as, or longer than the other); with the sealed split, twice that again, plus one when the two snakes are in
@@ -72,7 +74,11 @@ const MAX_H1: usize = 512;
 const MAX_H2: usize = 64;
 const MAX_NB: usize = 16;
 /// Room for the active features of one position (at most 3 per cell: a body or head, food, a territory cell; boards up to 400 cells).
-const MAX_FEATS: usize = 1280;
+const MAX_FEATS: usize = 1600;
+/// The most body cells a --near net lists (both snakes on a 400 cell board).
+const MAX_SEEN: usize = 512;
+/// What a cell of a --near window holds: 0-5 my body by bucket, 6-11 the enemy's, 12 food, 13 the other head, 14 off the board (train.py `build_near`).
+const NEAR_CLASSES: usize = 15;
 
 /// (width, height, file) of every net the engine knows. Filled in by nn_variants.py.
 const WEIGHTS: &[(i32, i32, &[u8])] = &[
@@ -132,6 +138,13 @@ struct Net {
     scalar_w: Vec<f32>,
     /// `--canon` nets: `w1` holds four copies of this many rows, one per mirroring (bit 0 left-right, bit 1 up-down); 0 for a net without.
     mirror_rows: usize,
+    /// `--near`: the window radius (0 = off), the row where the windows' rows start, and the row of the summed off-board rows ([side][head cell]).
+    near: usize,
+    near_base: usize,
+    wall_base: usize,
+    /// For a mirroring, a head square and a cell, at [(mirror * n + head) * n + cell]: the cell's place in the window around that head
+    /// ((dy + R) * (2R+1) + dx + R, after mirroring both), or `OUTSIDE`. One mirroring for a net without `--canon`, four with.
+    window: Vec<u16>,
     /// The first layer's weights, [feature][h1 + lw], rounded to i16: weight = value / w1_scale.
     w1: Aligned<i16>,
     w1_scale: f32,
@@ -208,14 +221,13 @@ fn parse(bytes: &[u8]) -> Net {
         rank[18] = Some(next + 1);
         next += 2;
     }
-    let inputs = next * w * h;
     let (mut nb, mut linear, mut contact, mut sealed, mut lead, mut edges, mut at, mut band_limit) = (1, false, 0, false, false, vec![], 20, 0);
     if new {
         nb = u16_at(20);
         linear = flags & 1 != 0;
         sealed = flags & 0x8000 != 0;
         lead = flags & 0x1000 != 0;
-        contact = ((flags & 0x07FF) >> 1) as i32;
+        contact = ((flags & 0x00FF) >> 1) as i32;
         let n_edges = nb / ((if contact > 0 { if lead { 4 } else { 2 } } else { 1 }) * (if sealed { 2 } else { 1 })) - 1;
         edges = (0..n_edges).map(|i| u16_at(24 + 2 * i) as i32).collect();
         at = 24 + 2 * n_edges;
@@ -224,6 +236,11 @@ fn parse(bytes: &[u8]) -> Net {
             at += 2;
         }
     }
+    let near = (flags >> 8) & 7;
+    let side_len = 2 * near + 1;
+    let board_inputs = next * w * h;
+    let inputs = board_inputs + if near > 0 { 2 * NEAR_CLASSES * side_len * side_len } else { 0 };
+    assert!(near <= 5, "net file does not fit this engine");
     assert!(nb >= 1 && nb <= MAX_NB, "net file does not fit this engine");
     let lw = if linear { nb } else { 0 };
     let mut take = |count: usize| {
@@ -234,12 +251,12 @@ fn parse(bytes: &[u8]) -> Net {
     let b1 = take(h1);
     let scalar_w = take(scalars * h1);
     let w1_f32 = take(inputs * (h1 + lw));
-    let (w1, w1_scale) = quantize(&w1_f32, h1 + lw, 2 * (w * h));
+    let (w1, w1_scale) = quantize(&w1_f32, h1 + lw, 2 * (w * h) + if near > 0 { 2 * side_len * side_len } else { 0 });
     // Everything that is built from the rows (tiles, band differences) is built once per mirroring.
     let canon = flags & 0x0800 != 0;
-    let (mut tables, mut tile_base, mut tile_groups, mut bands) = (Vec::new(), 0, 0, None);
+    let (mut tables, mut tile_base, mut tile_groups, mut bands, mut wall_base) = (Vec::new(), 0, 0, None, 0);
     for mirror in 0..if canon { 4 } else { 1 } {
-        let plain = if mirror == 0 { w1.clone() } else { mirrored(&w1, h1 + lw, w, h, mirror) };
+        let plain = if mirror == 0 { w1.clone() } else { mirrored(&w1, h1 + lw, w, h, board_inputs, mirror) };
         let (mut rows, base, groups) = with_tiles(plain, h1 + lw, &rank, w * h);
         if has_bands {
             let (more, b) = with_bands(rows, h1 + lw, &rank, w, h, flags & 0x2000 != 0, band_limit);
@@ -247,6 +264,9 @@ fn parse(bytes: &[u8]) -> Net {
             bands = Some(b);
         }
         (tile_base, tile_groups) = (base, groups);
+        if near > 0 {
+            (rows, wall_base) = with_walls(rows, h1 + lw, w, h, board_inputs, near);
+        }
         tables.extend(rows);
     }
     let mirror_rows = if canon { tables.len() / (4 * (h1 + lw)) } else { 0 };
@@ -257,15 +277,17 @@ fn parse(bytes: &[u8]) -> Net {
     let w3 = take(nb * h2);
     let b3 = take(nb);
     assert_eq!(at, bytes.len(), "net file has the wrong size");
-    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, nb, edges, contact, sealed, lead, lw, bands, lin_s, rank, eval_per_logit, b1, scalar_w, mirror_rows, w1: Aligned::new(w1), w1_scale, tile_base, tile_groups, w2: Aligned::new(w2), b2, w3, b3 }
+    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, nb, edges, contact, sealed, lead, lw, bands, lin_s, rank, eval_per_logit, b1, scalar_w, mirror_rows, w1: Aligned::new(w1), w1_scale, tile_base, tile_groups, w2: Aligned::new(w2), b2, w3, b3, near, near_base: board_inputs, wall_base, window: window_table(w, h, near, if canon { 4 } else { 1 }) }
 }
 
 /// The rows of the first layer as they are read when the board is mirrored (`mirror` bit 0 left-right, bit 1 up-down): the row of a plane's cell
 /// is the net's row for the same plane at the mirrored cell.
-fn mirrored(w1: &[i16], stride: usize, w: usize, h: usize, mirror: usize) -> Vec<i16> {
+/// Only the first `board` rows are planes of board cells; the rows after them (the windows of --near) are copied as they are, and the caller
+/// mirrors the offsets instead.
+fn mirrored(w1: &[i16], stride: usize, w: usize, h: usize, board: usize, mirror: usize) -> Vec<i16> {
     let n = w * h;
-    let mut out = vec![0i16; w1.len()];
-    for (f, row) in out.chunks_exact_mut(stride).enumerate() {
+    let mut out = w1.to_vec();
+    for (f, row) in out.chunks_exact_mut(stride).take(board).enumerate() {
         let (plane, cell) = (f / n, f % n);
         let (x, y) = (cell % w, cell / w);
         let x = if mirror & 1 != 0 { w - 1 - x } else { x };
@@ -273,6 +295,59 @@ fn mirrored(w1: &[i16], stride: usize, w: usize, h: usize, mirror: usize) -> Vec
         row.copy_from_slice(&w1[(plane * n + y * w + x) * stride..][..stride]);
     }
     out
+}
+
+/// Appends, for each window (mine, the enemy's) and each square its head can be on, the sum of the rows of the window's cells that are off the
+/// board there, so that the walls cost one row per head. Returns the rows and the index of the first of these.
+fn with_walls(mut w1: Vec<i16>, stride: usize, w: usize, h: usize, near_base: usize, near: usize) -> (Vec<i16>, usize) {
+    let (n, side_len, r) = (w * h, 2 * near + 1, near as i32);
+    let base = w1.len() / stride;
+    w1.resize(w1.len() + 2 * n * stride, 0);
+    for side in 0..2 {
+        for head in 0..n {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let (x, y) = ((head % w) as i32 + dx, (head / w) as i32 + dy);
+                    if x >= 0 && y >= 0 && x < w as i32 && y < h as i32 {
+                        continue;
+                    }
+                    let f = near_base + (side * NEAR_CLASSES + 14) * side_len * side_len + (dy + r) as usize * side_len + (dx + r) as usize;
+                    for j in 0..stride {
+                        let row = (base + side * n + head) * stride + j;
+                        w1[row] = w1[row].wrapping_add(w1[f * stride + j]);
+                    }
+                }
+            }
+        }
+    }
+    (w1, base)
+}
+
+const OUTSIDE: u16 = u16::MAX;
+
+/// See `Net::window` (empty without --near).
+fn window_table(w: usize, h: usize, near: usize, mirrors: usize) -> Vec<u16> {
+    if near == 0 {
+        return Vec::new();
+    }
+    let (n, r, side_len) = (w * h, near as i32, 2 * near + 1);
+    let mut table = vec![OUTSIDE; mirrors * n * n];
+    for mirror in 0..mirrors {
+        let place = |c: usize| {
+            let (x, y) = (c % w, c / w);
+            ((if mirror & 1 != 0 { w - 1 - x } else { x }) as i32, (if mirror & 2 != 0 { h - 1 - y } else { y }) as i32)
+        };
+        for head in 0..n {
+            for cell in 0..n {
+                let ((hx, hy), (x, y)) = (place(head), place(cell));
+                let (dx, dy) = (x - hx, y - hy);
+                if dx.abs() <= r && dy.abs() <= r {
+                    table[(mirror * n + head) * n + cell] = ((dy + r) as usize * side_len + (dx + r) as usize) as u16;
+                }
+            }
+        }
+    }
+    table
 }
 
 /// Appends the territory tiles to the first layer's rows. A territory plane (mine, theirs) is looked at 4 cells at a time: for every group of 4
@@ -492,6 +567,9 @@ impl Net {
                 occupied.set(cell_of(head));
             }
         }
+        // For --near: the body and food cells listed below, each with its class.
+        let mut seen = [MaybeUninit::<(u16, u16)>::uninit(); MAX_SEEN];
+        let mut ns = 0usize;
         // Bodies from the tail up, so where segments are stacked the one that frees the cell last is the one that counts.
         for (snake, base) in [(me, 2usize), (enemy, 8usize)] {
             let len = snake.body.len();
@@ -512,6 +590,10 @@ impl Net {
                 }
                 let bucket = TTL_BUCKET[ttl.min(13) as usize] as usize;
                 add(base + bucket, cell);
+                if self.near > 0 {
+                    seen[ns].write((cell as u16, (base - 2 + bucket) as u16));
+                    ns += 1;
+                }
             }
         }
         if let Some(r) = self.rank[14] {
@@ -549,14 +631,18 @@ impl Net {
                 }
             }
         }
-        let mut rows = [MaybeUninit::<i16>::uninit(); MAX_H1 + MAX_NB];
-        let table = if self.mirror_rows == 0 {
-            &self.w1[..]
+        let mirror = if self.mirror_rows == 0 {
+            0
         } else {
             let head = me.body.head();
-            let mirror = (2 * head.x > self.w - 1) as usize | ((2 * head.y > self.h - 1) as usize) << 1;
-            &self.w1[mirror * self.mirror_rows * stride..][..self.mirror_rows * stride]
+            (2 * head.x > self.w - 1) as usize | ((2 * head.y > self.h - 1) as usize) << 1
         };
+        if self.near > 0 {
+            // SAFETY: seen[..ns] were written by the body loop.
+            self.near_features(grid, me, enemy, mirror, unsafe { init(&seen, ns) }, &mut feats, &mut nf);
+        }
+        let mut rows = [MaybeUninit::<i16>::uninit(); MAX_H1 + MAX_NB];
+        let table = if self.mirror_rows == 0 { &self.w1[..] } else { &self.w1[mirror * self.mirror_rows * stride..][..self.mirror_rows * stride] };
         // SAFETY: feats[..nf] were written by `add` and `add_feature`; sum_rows writes every element of rows[..stride].
         let rows = unsafe {
             sum_rows(table, init(&feats, nf), stride, &mut rows[..stride]);
@@ -675,6 +761,48 @@ impl Net {
 }
 
 impl Net {
+    /// The inputs of the windows around the two heads (--near), as train.py `build_near` makes them: `seen` are the body cells with their classes
+    /// (0-11); `mirror` as for a --canon net. Whether a cell is in a window is not predictable, so the input is always written and only
+    /// counted when it is.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn near_features<const W: usize, const N: usize>(
+        &self, grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState, mirror: usize, seen: &[(u16, u16)], feats: &mut [MaybeUninit<u16>; MAX_FEATS],
+        nf: &mut usize,
+    ) {
+        let n = (self.w * self.h) as usize;
+        let area = (2 * self.near + 1) * (2 * self.near + 1);
+        let cell_of = |p: snake_domain::Point| (p.y * self.w + p.x) as usize;
+        let heads = [cell_of(me.body.head()), cell_of(enemy.body.head())];
+        let windows = heads.map(|head| &self.window[(mirror * n + head) * n..][..n]);
+        let mut add = |side: usize, class: usize, at: u16| {
+            feats[*nf].write((self.near_base + (side * NEAR_CLASSES + class) * area).wrapping_add(at as usize) as u16);
+            *nf += (at != OUTSIDE) as usize;
+        };
+        add(0, 13, windows[0][heads[1]]);
+        add(1, 13, windows[1][heads[0]]);
+        for &(cell, class) in seen {
+            add(0, class as usize, windows[0][cell as usize]);
+            add(1, class as usize, windows[1][cell as usize]);
+        }
+        for (i, &word) in grid.food.words.iter().enumerate().take(n.div_ceil(64)) {
+            let mut word = word;
+            while word != 0 {
+                let cell = i * 64 + word.trailing_zeros() as usize;
+                word &= word - 1;
+                add(0, 12, windows[0][cell]);
+                add(1, 12, windows[1][cell]);
+            }
+        }
+        // The off-board rows go by the head's square as the mirrored board has it.
+        for (side, &head) in heads.iter().enumerate() {
+            let (x, y) = (head % self.w as usize, head / self.w as usize);
+            let x = if mirror & 1 != 0 { self.w as usize - 1 - x } else { x };
+            let y = if mirror & 2 != 0 { self.h as usize - 1 - y } else { y };
+            add_feature(feats, nf, self.wall_base + side * n + y * self.w as usize + x);
+        }
+    }
+
     /// The two snakes are in separate rooms: no cell a head can step into next turn (not in `blocked`) is reachable from the other head through
     /// such cells. The search stops as soon as the rooms are found to meet, which is the usual case.
     #[inline(always)]

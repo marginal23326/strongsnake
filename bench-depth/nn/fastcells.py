@@ -36,7 +36,7 @@ class Sparse:
 
 
 class Fast:
-    def __init__(self, lib, records, w, h, groups_planes):
+    def __init__(self, lib, records, w, h, groups_planes, near=0):
         """`records` are train.py's packed records (a structured array; its `cells` field is read in place)."""
         self.lib, self.records, self.n, self.w, self.h = lib, records, w * h, w, h
         self.stride = records.dtype.itemsize
@@ -44,6 +44,7 @@ class Fast:
         self.off = np.full(18, -1, np.int32)
         for rank, plane in enumerate(groups_planes):
             self.off[plane] = rank * self.n
+        self.near, self.near_base = near, len(groups_planes) * self.n       # train.py --near: its inputs come after the board's
         # The mirror images of train.py `build`, as "which source cell": bit 0 left-right, bit 1 up-down, bit 2 the diagonal (square boards).
         grid = np.arange(self.n, dtype=np.int32).reshape(h, w)
         self.perm = np.zeros((8, self.n), np.int32)
@@ -67,14 +68,14 @@ class Fast:
         territory cells and head cells. With `canon` each board is then mirrored so that my head is in the low-left quarter."""
         rows = np.ascontiguousarray(rows, np.int64)
         p = np.ascontiguousarray(p, np.int64)
-        size, cap = len(rows), 2 * self.n
+        size, cap = len(rows), 2 * self.n + 2 * (2 * self.near + 1) ** 2
         idx = np.empty((size, cap), np.int32)
         length = np.empty(size, np.int32)
         info = np.empty((size, 4), np.int32)
         self.each_part(size, lambda i, b0, b1: self.lib.features(
             POINTER(self.cells), I64(self.stride), pointer(rows), pointer(p), I64(b0), I64(b1), I64(self.n), pointer(self.perm), I64(flip),
             pointer(self.off), pointer(idx), pointer(length), pointer(info),
-            I64(canon), I64(self.w), I64(self.h)))
+            I64(canon), I64(self.w), I64(self.h), I64(cap), I64(self.near), I64(self.near_base)))
         return Sparse(idx, length, self), info
 
     def first_layer(self, weight, bias, x):
@@ -109,6 +110,6 @@ class _First(torch.autograd.Function):
         return torch.from_numpy(total).t(), grad.sum(0), None, None
 
 
-def load(records, w, h, planes):
+def load(records, w, h, planes, near=0):
     lib = compile_library()
-    return Fast(lib, records, w, h, planes) if lib else None
+    return Fast(lib, records, w, h, planes, near) if lib else None
