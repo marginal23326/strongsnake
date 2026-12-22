@@ -28,20 +28,24 @@ void features(const uint8_t *cells, int64_t stride, const int64_t *rows, const i
         }
         for (int t = 0; t < 4; t++) land[me][t] = t == 0 || t == 3 ? -1 : off[(t - 1) == me ? 15 : 16];
     }
-    /* source[k]: the flip `variant`, then the mirror k (variants 0..3 are the plain mirrors). place: where the flip puts a cell. */
-    int32_t source_of[4][n], place[n];
-    for (int k = 0; k < 4; k++)
+    /* source[k]: the flip `variant`, then the mirror k (variants 0..3 are the plain mirrors; 4..7, for canon 2 on a square board, the
+     * same followed by the diagonal). place: where the flip puts a cell. */
+    int32_t source_of[8][n], place[n];
+    int diag = canon == 2 && w == h;
+    for (int k = 0; k < (diag ? 8 : 4); k++)
         for (int64_t i = 0; i < n; i++) source_of[k][i] = perm[variant * n + perm[k * n + i]];
     for (int64_t i = 0; i < n; i++) place[source_of[0][i]] = (int32_t)i;
     for (int64_t b = b0; b < b1; b++) {
         const uint8_t *c = cells + rows[b] * stride;
         int me = (int)p[b];
         const int32_t *source = source_of[0];
-        if (canon)          /* my head to the low-left quarter, as train.py `build` and nn.rs do */
+        if (canon)          /* my head to the low-left quarter (diag: and not above the diagonal), as train.py `build` and nn.rs do */
             for (int64_t i = 0; i < n; i++)
                 if ((c[i] & 15) == 2 + me) {
                     int64_t x = place[i] % w, y = place[i] / w;
-                    source = source_of[(2 * x > w - 1) + 2 * (2 * y > h - 1)];
+                    int fx = 2 * x > w - 1, fy = 2 * y > h - 1;
+                    int above = diag && (fy ? h - 1 - y : y) > (fx ? w - 1 - x : x);
+                    source = source_of[fx + 2 * fy + 4 * above];
                     break;
                 }
         int32_t *out = idx + b * cap;

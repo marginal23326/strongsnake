@@ -63,9 +63,9 @@ class Fast:
         cuts = [size * i // PARTS for i in range(PARTS + 1)]
         list(self.pool.map(lambda i: work(i, cuts[i], cuts[i + 1]), range(PARTS)))
 
-    def features(self, rows, p, flip, canon=False):
+    def features(self, rows, p, flip, canon=0):
         """The inputs of the records `rows` from the view `p` (0 or 1 per position), mirrored by `flip`; and per position my and the enemy's
-        territory cells and head cells. With `canon` each board is then mirrored so that my head is in the low-left quarter."""
+        territory cells and head cells. With `canon` 1 each board is then mirrored so that my head is in the low-left quarter, with 2 also not above the diagonal (square boards)."""
         rows = np.ascontiguousarray(rows, np.int64)
         p = np.ascontiguousarray(p, np.int64)
         size, cap = len(rows), 2 * self.n + 2 * (2 * self.near + 1) ** 2

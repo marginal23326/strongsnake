@@ -349,9 +349,13 @@ def build_sparse(fast, rows, p, f, flip, w, h, with_dist=False, canon=False):
 
 
 def mirror_tables(w, h, device="cpu"):
-    """[4][cells]: the source cell of each cell when the board is mirrored left-right (bit 0) and/or up-down (bit 1)."""
+    """[4 or 8][cells]: the source cell of each cell when the board is mirrored left-right (bit 0) and/or up-down (bit 1), and then, on a
+    square board, across the diagonal (bit 2)."""
     grid = torch.arange(w * h, device=device).view(h, w)
-    return torch.stack([grid, grid.flip(1), grid.flip(0), grid.flip(0, 1)]).reshape(4, -1)
+    flips = [grid, grid.flip(1), grid.flip(0), grid.flip(0, 1)]
+    if w == h:
+        flips += [g.t() for g in flips]
+    return torch.stack(flips).reshape(len(flips), -1)
 
 
 def build(cells, p, f, flip, w, h, groups, planes_on, n_scalars=N_SCALARS, with_dist=False, bands=None, canon=False, near=0):
@@ -370,7 +374,11 @@ def build(cells, p, f, flip, w, h, groups, planes_on, n_scalars=N_SCALARS, with_
         c = c.reshape(B, n)
     if canon:           # --canon: mirror each board so that my head is in the low-left quarter (the middle row or column stays). nn.rs does the same
         head = ((c & 0xFFF) == ((p + 1) << 8).int()[:, None]).int().argmax(1)
-        which = (2 * (head % w) > w - 1).long() + 2 * (2 * (head // w) > h - 1).long()
+        fx, fy = 2 * (head % w) > w - 1, 2 * (head // w) > h - 1
+        which = fx.long() + 2 * fy.long()
+        if canon == 2 and w == h:     # --canon-diag: then across the diagonal, so that my head is not above it
+            x, y = torch.where(fx, w - 1 - head % w, head % w), torch.where(fy, h - 1 - head // w, head // w)
+            which += 4 * (y > x).long()
         c = c.gather(1, mirror_tables(w, h, c.device)[which])
     content = c & 0xFFF
     terr = (c >> 12) & 3
@@ -553,9 +561,9 @@ def read_net(path):
     if magic == MAGIC2:
         nb, flags = struct.unpack_from("<HH", raw, at)
         at += 4
-    canon = bool(flags & 0x0800)
+    canon = (2 if flags & 0x0080 else 1) if flags & 0x0800 else 0
     assert magic in (MAGIC, MAGIC2) and not flags & (1 | 0x4000 | 0x1000 | 0x8000), f"{path}: only a net without --linear, --bands, --lead and --sealed can be continued"
-    contact, near = (flags & 0x00FF) >> 1, (flags >> 8) & 7
+    contact, near = (flags & 0x007F) >> 1, (flags >> 8) & 7
     edges = list(struct.unpack_from(f"<{nb // (2 if contact else 1) - 1}H", raw, at))
     at += 2 * len(edges)
     planes = len(enabled_planes(groups))
@@ -644,6 +652,7 @@ def main():
     ap.add_argument("--val-every", type=int, default=25, help="every this many games, one goes to validation")
     ap.add_argument("--init", default="", help="start from the weights of an earlier net instead of from nothing: a tag (nn/weights/<tag>/nn_<board>.bin) or a file name, where {board} stands for the board. Its hidden sizes, groups, buckets and eval scale are used. Give a lower --lr and fewer --epochs with it")
     ap.add_argument("--canon", action="store_true", help="mirror every position so that my head is in the low-left quarter of the board; the net learns one orientation instead of four (the engine does the same, at no cost per position)")
+    ap.add_argument("--canon-diag", action="store_true", help="--canon, and on a square board also mirror across the diagonal so that my head is not above it: one orientation of eight (on other boards the same as --canon)")
     ap.add_argument("--keep", default="best", choices=["best", "last"], help="which epoch's net to write: the one with the lowest validation log-loss against the game result (which is not what the training aims at: that is mostly the softened teacher), or the last one")
     ap.add_argument("--factor", default="", help="shared first-layer weights while training, added into the net at the end: a comma list of plane, body, line (see Factor)")
     ap.add_argument("--no-fast", action="store_true", help="build dense inputs in torch instead of using fastcells.c (same mathematics, several times slower)")
@@ -659,6 +668,7 @@ def main():
     np.random.seed(a_.seed)
     w, h = map(int, a_.board.split("x"))
     n = w * h
+    a_.canon = (2 if w == h else 1) if a_.canon_diag else int(a_.canon)      # 0 none, 1 the quarter, 2 the eighth (square boards)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     paths = sorted(glob.glob(f"{a_.data}/**/pos_{a_.board}_*.bin*", recursive=True))
     if not paths:
@@ -746,6 +756,7 @@ def main():
         edges, a_eval = start["edges"], start["a_eval"]          # its output is a correction on the hand eval at its own scale
         a_.buckets = len(edges) + 1
         print(f"--init {a_.init}: continuing that net; logit per eval unit {a_eval:.3g}, lengths cut at {edges}")
+    assert 0 <= a_.contact < 64, "--contact is at most 63"
     assert not a_.lead or (a_.contact > 0 and not a_.sealed), "--lead needs --contact and does not go with --sealed"
     assert (a_.buckets if a_.buckets > 1 else 1) * ((4 if a_.lead else 2) if a_.contact else 1) * (2 if a_.sealed else 1) <= 16, "the engine has room for 16 buckets"
     if a_.contact:
@@ -874,8 +885,8 @@ def export(net, args, w, h, nin, a_eval, originals, va_idx, dev, batch, w1_scale
         new = nb > 1 or net.linear or bool(bands) or args.canon or args.near > 0
         f.write(struct.pack("<4sHHHHHHf", MAGIC2 if new else MAGIC, w, h, h1, h2, args.groups, N_SCALARS_2 if args.features == 2 else N_SCALARS, 1.0 / a_eval))
         if new:
-            flags = int(net.linear) + 2 * net.contact + (args.near << 8) + (0x0800 if args.canon else 0) + (0x1000 if net.lead else 0) + (0x8000 if net.sealed else 0) + (0x4000 + (0x2000 if bands[0] == "dist" else 0) if bands else 0)
-            f.write(struct.pack("<HH", nb, flags))          # flags: bit 0 the linear path, bit 15 the sealed split, bit 14 the territory bands (bit 13: dist, else margin), bit 11 --canon, bits 8-10 --near, bits 1-7 the contact distance
+            flags = int(net.linear) + 2 * net.contact + (args.near << 8) + (0x0800 if args.canon else 0) + (0x0080 if args.canon == 2 else 0) + (0x1000 if net.lead else 0) + (0x8000 if net.sealed else 0) + (0x4000 + (0x2000 if bands[0] == "dist" else 0) if bands else 0)
+            f.write(struct.pack("<HH", nb, flags))          # flags: bit 0 the linear path, bit 15 the sealed split, bit 14 the territory bands (bit 13: dist, else margin), bit 11 --canon, bit 7 --canon-diag, bits 8-10 --near, bits 1-6 the contact distance
             f.write(struct.pack(f"<{net.edges.numel()}H", *[int(e) for e in net.edges.tolist()]))
             if bands:
                 f.write(struct.pack("<h", bands[1]))
