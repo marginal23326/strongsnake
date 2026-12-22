@@ -447,6 +447,39 @@ def first_layer(net):
     return torch.cat([net.l1.weight, net.lin.weight]) if net.linear else net.l1.weight
 
 
+def read_net(path):
+    """A net file written by `export` (without the linear path and bands), as the numbers and arrays that `start_from` puts into a Net."""
+    raw = open(path, "rb").read()
+    magic, w, h, h1, h2, groups, scalars, per_logit = struct.unpack_from("<4sHHHHHHf", raw)
+    at, nb, flags = 20, 1, 0
+    if magic == MAGIC2:
+        nb, flags = struct.unpack_from("<HH", raw, at)
+        at += 4
+    assert magic in (MAGIC, MAGIC2) and not flags & (1 | 0x4000 | 0x1000 | 0x8000), f"{path}: only a net without --linear, --bands, --lead and --sealed can be continued"
+    contact = (flags & 0x0FFF) >> 1
+    edges = list(struct.unpack_from(f"<{nb // (2 if contact else 1) - 1}H", raw, at))
+    at += 2 * len(edges)
+    planes = len(enabled_planes(groups))
+
+    def take(*shape):
+        nonlocal at
+        count = int(np.prod(shape))
+        out = np.frombuffer(raw, "<f4", count, at).reshape(shape)
+        at += 4 * count
+        return out.copy()
+
+    net = {"board": (w, h), "h1": h1, "h2": h2, "groups": groups, "scalars": scalars, "contact": contact, "edges": edges, "a_eval": 1.0 / per_logit}
+    net["l1.bias"] = take(h1)
+    net["ls.weight"] = take(scalars, h1).T
+    net["l1.weight"] = take(planes * w * h, h1).T
+    net["l2.bias"] = take(nb * h2)
+    net["l2.weight"] = take(nb, h1, h2).transpose(0, 2, 1).reshape(nb * h2, h1)
+    net["l3.weight"] = take(nb, h2)
+    net["l3.bias"] = take(nb)
+    assert at == len(raw), f"{path}: unexpected size"
+    return net
+
+
 def fit_scale(score, z):
     """The `a` in sigmoid(a * score) that fits the results best (cross-entropy), by 1-D LBFGS."""
     score = score.clamp(-1e6, 1e6).double()
@@ -506,6 +539,7 @@ def main():
     ap.add_argument("--tree-only", action="store_true",
                     help="from a data file that holds tree samples (`gen --leaf`), use only the tree samples, not the game's own positions (files without any are used whole)")
     ap.add_argument("--val-every", type=int, default=25, help="every this many games, one goes to validation")
+    ap.add_argument("--init", default="", help="start from the weights of an earlier net instead of from nothing: a tag (nn/weights/<tag>/nn_<board>.bin) or a file name, where {board} stands for the board. Its hidden sizes, groups, buckets and eval scale are used. Give a lower --lr and fewer --epochs with it")
     ap.add_argument("--factor", default="", help="shared first-layer weights while training, added into the net at the end: a comma list of plane, body, line (see Factor)")
     ap.add_argument("--no-fast", action="store_true", help="build dense inputs in torch instead of using fastcells.c (same mathematics, several times slower)")
     ap.add_argument("--seed", type=int, default=1)
@@ -590,6 +624,17 @@ def main():
         edges = sorted(set(int(v) for v in np.quantile(total, [k / a_.buckets for k in range(1, a_.buckets)]).round()))
         edges = [e for e in edges if e > total.min()]
         print(f"--buckets {a_.buckets}: total snake length cut at {edges}")
+    start = None
+    if a_.init:
+        name = a_.init if a_.init.endswith(".bin") else os.path.join(os.path.dirname(os.path.abspath(__file__)), "weights", a_.init, "nn_{board}.bin")
+        start = read_net(name.replace("{board}", a_.board))
+        assert start["board"] == (w, h) and not a_.linear and not bands and not a_.lead and not a_.sealed, "--init: the net does not fit these options"
+        a_.hidden, a_.hidden2, a_.groups, a_.contact = start["h1"], start["h2"], start["groups"], start["contact"]
+        a_.features = 2 if start["scalars"] == N_SCALARS_2 else 1
+        assert enabled_planes(a_.groups) == planes_on and a_.features == (2 if n_scalars == N_SCALARS_2 else 1), "--init: give the same --groups and --features as the net has"
+        edges, a_eval = start["edges"], start["a_eval"]          # its output is a correction on the hand eval at its own scale
+        a_.buckets = len(edges) + 1
+        print(f"--init {a_.init}: continuing that net; logit per eval unit {a_eval:.3g}, lengths cut at {edges}")
     assert not a_.lead or (a_.contact > 0 and not a_.sealed), "--lead needs --contact and does not go with --sealed"
     assert (a_.buckets if a_.buckets > 1 else 1) * ((4 if a_.lead else 2) if a_.contact else 1) * (2 if a_.sealed else 1) <= 16, "the engine has room for 16 buckets"
     if a_.contact:
@@ -599,6 +644,11 @@ def main():
     if a_.sealed:
         print(f"--sealed: every bucket is split by the snakes being in separate rooms or not; {(len(edges) + 1) * (2 if a_.contact else 1) * 2} buckets")
     net = Net(nin, a_.hidden, a_.hidden2, n_scalars, edges, a_.linear, a_.contact, a_.sealed, a_.lead, a_.dropout, a_.init_out).to(dev)
+    if start:
+        with torch.no_grad():
+            for key, value in start.items():
+                if "." in key:
+                    net.get_parameter(key).copy_(torch.from_numpy(np.ascontiguousarray(value)))
     if a_.factor:
         net.factor = Factor(a_.factor.split(","), planes_on, w, h, a_.hidden).to(dev)
         print(f"--factor {a_.factor}: shared first-layer weights while training")
@@ -638,7 +688,7 @@ def main():
             print(f"| {key} | " + " | ".join(f"{x:.4f}" for x in v) + " |")
 
     teach_scale = a_teach if a_.label_temp == 1.0 else a_teach * a_.label_temp
-    report(validate(net), "validation before training (the net adds 0, so `net` = hand eval)")
+    report(validate(net), "validation before training" + (" (the net given by --init)" if start else " (the net adds 0, so `net` = hand eval)"))
     best, best_state = 1e9, None
     t_run = time.time()
     for epoch in range(a_.epochs):
