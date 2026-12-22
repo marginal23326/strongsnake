@@ -552,6 +552,7 @@ def main():
     ap.add_argument("--val-every", type=int, default=25, help="every this many games, one goes to validation")
     ap.add_argument("--init", default="", help="start from the weights of an earlier net instead of from nothing: a tag (nn/weights/<tag>/nn_<board>.bin) or a file name, where {board} stands for the board. Its hidden sizes, groups, buckets and eval scale are used. Give a lower --lr and fewer --epochs with it")
     ap.add_argument("--canon", action="store_true", help="mirror every position so that my head is in the low-left quarter of the board; the net learns one orientation instead of four (the engine does the same, at no cost per position)")
+    ap.add_argument("--keep", default="best", choices=["best", "last"], help="which epoch's net to write: the one with the lowest validation log-loss against the game result (which is not what the training aims at: that is mostly the softened teacher), or the last one")
     ap.add_argument("--factor", default="", help="shared first-layer weights while training, added into the net at the end: a comma list of plane, body, line (see Factor)")
     ap.add_argument("--no-fast", action="store_true", help="build dense inputs in torch instead of using fastcells.c (same mathematics, several times slower)")
     ap.add_argument("--seed", type=int, default=1)
@@ -736,11 +737,13 @@ def main():
         res = validate(net)
         print(f"epoch {epoch + 1}/{a_.epochs}: train loss {tot / steps_per_epoch:.4f}, validation log-loss vs result: net {res['net'][0]:.4f} "
               f"(hand eval {res['hand eval'][0]:.4f}), {time.time() - t0:.0f} s, memory {rss_mb()[0]} MB (peak {rss_mb()[1]})")
-        if res["net"][0] < best:
+        if res["net"][0] < best or a_.keep == "last":
+            kept = epoch + 1
             best, best_state = res["net"][0], {k: v.detach().clone() for k, v in net.state_dict().items()}
     net.load_state_dict(best_state)
     net.coalesce()
-    report(validate(net), "validation, best epoch")
+    print(f"kept the net of epoch {kept} of {a_.epochs} (--keep {a_.keep})")
+    report(validate(net), "validation, kept epoch")
 
     # What the engine will do to the first layer (nn.rs `quantize`): round it to 16 bits with a scale that keeps the 2 * cells largest weights of
     # a unit from overflowing. Large weights mean a coarse scale and so a noisier net.
