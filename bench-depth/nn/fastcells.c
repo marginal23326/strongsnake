@@ -1,0 +1,91 @@
+/* The two slow parts of training, for the CPU (bench-depth/nn/fastcells.py compiles this file and calls it; train.py uses it by default).
+ *
+ * train.py's dense way builds one float per plane and cell (2448 per 16x9 position, of which about 150 are 1) and multiplies the whole thing by
+ * the first layer's weights. Here a position is instead the list of its active inputs, and the first layer is the sum of their weight rows
+ * (forward) and the addition of the output's gradient to those rows (backward), as NNUE trainers do it. The same mathematics, so the same net up
+ * to float rounding.
+ *
+ * Every function works on the positions [b0, b1) only, so the caller can run parts on threads. A position's list is idx[b * 2n ...], len[b] long.
+ */
+#include <stdint.h>
+#include <string.h>
+
+/* The active inputs of each position, from the packed cells of train.py (`pack_cells`: low 4 bits what is in the cell, next 2 the territory).
+ * cells + rows[b] * stride is the first cell of position b; perm + variant * n says which source cell each cell of the (mirrored) board is.
+ * off[plane] is where that plane's inputs start (-1: plane switched off); planes as in train.py `build`.
+ * info[4b..]: my territory cells, the enemy's, my head's cell, the enemy's head's cell (0 if it is not there). */
+void features(const uint8_t *cells, int64_t stride, const int64_t *rows, const int64_t *p, int64_t b0, int64_t b1, int64_t n,
+              const int32_t *perm, int64_t variant, const int32_t *off, int32_t *idx, int32_t *len, int32_t *info) {
+    int32_t what[2][16], land[2][4];
+    for (int me = 0; me < 2; me++) {
+        for (int code = 0; code < 16; code++) {
+            int plane = -1;
+            if (code == 1) plane = 14;
+            else if (code == 2 || code == 3) plane = (code - 2) != me;
+            else if (code >= 4) plane = ((code - 4) / 6 == me ? 2 : 8) + (code - 4) % 6;
+            what[me][code] = plane < 0 ? -1 : off[plane];
+        }
+        for (int t = 0; t < 4; t++) land[me][t] = t == 0 || t == 3 ? -1 : off[(t - 1) == me ? 15 : 16];
+    }
+    const int32_t *source = perm + variant * n;
+    for (int64_t b = b0; b < b1; b++) {
+        const uint8_t *c = cells + rows[b] * stride;
+        int me = (int)p[b];
+        int32_t *out = idx + b * 2 * n;
+        int32_t m = 0, mine = 0, theirs = 0, head_me = 0, head_en = 0;
+        for (int64_t i = 0; i < n; i++) {
+            int v = c[source[i]];
+            if (!v) continue;
+            int code = v & 15, terr = v >> 4;
+            if (code) {
+                if (what[me][code] >= 0) out[m++] = what[me][code] + (int32_t)i;
+                if (code == 2 + me) head_me = (int32_t)i;
+                else if (code == 3 - me) head_en = (int32_t)i;
+            }
+            if (terr) {
+                if (terr - 1 == me) mine++;
+                else theirs++;
+                if (land[me][terr] >= 0) out[m++] = land[me][terr] + (int32_t)i;
+            }
+        }
+        len[b] = m;
+        info[4 * b] = mine;
+        info[4 * b + 1] = theirs;
+        info[4 * b + 2] = head_me;
+        info[4 * b + 3] = head_en;
+    }
+}
+
+typedef float v8 __attribute__((vector_size(32), aligned(4), may_alias));
+
+/* out[b] = bias + the sum of the rows w[input] of the position's inputs. w is [inputs][h], h a multiple of 8. */
+#define SUM_ROWS(K) do { v8 a[K]; for (int q = 0; q < K; q++) a[q] = ((const v8 *)(bias + u))[q];                  \
+        for (int32_t j = 0; j < count; j++) { const v8 *row = (const v8 *)(w + (int64_t)list[j] * h + u);          \
+            for (int q = 0; q < K; q++) a[q] += row[q]; }                                                          \
+        for (int q = 0; q < K; q++) ((v8 *)(out + b * h + u))[q] = a[q]; } while (0)
+
+void first_forward(const float *w, const float *bias, int64_t h, const int32_t *idx, const int32_t *len, int64_t cap,
+                   int64_t b0, int64_t b1, float *out) {
+    for (int64_t b = b0; b < b1; b++) {
+        const int32_t *list = idx + b * cap;
+        int32_t count = len[b];
+        int64_t u = 0;
+        for (; u + 64 <= h; u += 64) SUM_ROWS(8);
+        for (; u < h; u += 8) SUM_ROWS(1);
+    }
+}
+
+/* The gradient: g[b] (the gradient of the h outputs) is added to the row of each of the position's inputs in gw ([inputs][h]). */
+#define ADD_ROWS(K) do { v8 a[K]; for (int q = 0; q < K; q++) a[q] = ((const v8 *)(g + b * h + u))[q];             \
+        for (int32_t j = 0; j < count; j++) { v8 *row = (v8 *)(gw + (int64_t)list[j] * h + u);                     \
+            for (int q = 0; q < K; q++) row[q] += a[q]; } } while (0)
+
+void first_backward(const float *g, int64_t h, const int32_t *idx, const int32_t *len, int64_t cap, int64_t b0, int64_t b1, float *gw) {
+    for (int64_t b = b0; b < b1; b++) {
+        const int32_t *list = idx + b * cap;
+        int32_t count = len[b];
+        int64_t u = 0;
+        for (; u + 64 <= h; u += 64) ADD_ROWS(8);
+        for (; u < h; u += 8) ADD_ROWS(1);
+    }
+}

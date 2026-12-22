@@ -29,6 +29,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import fastcells
+
 HEADER = 44
 N_PLANES = 17
 N_SCALARS = 12                          # feature set 1; feature set 2 adds four more (see build)
@@ -235,6 +237,35 @@ def sealed_of(cells, len0, len1, w, h):
     return ~(reach & goal).flatten(1).any(1)
 
 
+def dense_numbers(p0, f, my_len, en_len, my_t, en_t, n):
+    """The 12 dense numbers, (B, 12). `my_t` and `en_t` are the territory cell counts, `p0` says that snake 0 is "me"."""
+    ev = torch.where(p0, f["e0"], f["e1"]).float()
+    ft_my = torch.where(p0, f["ft0"], f["ft1"]).float()
+    ft_en = torch.where(p0, f["ft1"], f["ft0"]).float()
+    never = lambda t: torch.where(t == 0, torch.full_like(t, 20.0), t.clamp(max=20.0)) / 20.0
+    return torch.stack([
+        my_len / 50.0, en_len / 50.0, ((my_len - en_len) / 10.0).clamp(-3, 3),
+        torch.where(p0, f["hp0"], f["hp1"]).float() / 100.0, torch.where(p0, f["hp1"], f["hp0"]).float() / 100.0,
+        my_t / n, en_t / n, (my_t - en_t) / n, never(ft_my), never(ft_en),
+        (ev / UNIT_SCALE).clamp(-6, 6) / 6.0, f["nfood"].float() / 10.0,
+    ], 1)
+
+
+def build_sparse(fast, rows, p, f, flip, w, h, with_dist=False):
+    """What `build` gives for the records `rows` of the default recipe, with x as the list of active inputs (fastcells.py)."""
+    x, info = fast.features(rows, p.numpy(), flip)
+    info = torch.from_numpy(info)
+    p0 = p == 0
+    my_len = torch.where(p0, f["len0"], f["len1"]).int()
+    en_len = torch.where(p0, f["len1"], f["len0"]).int()
+    sc = dense_numbers(p0, f, my_len, en_len, info[:, 0].float(), info[:, 1].float(), w * h)
+    if with_dist:
+        me, en = info[:, 2], info[:, 3]
+        dist = (me % w - en % w).abs() + (me // w - en // w).abs()
+        sc = torch.cat([sc, dist[:, None].float()], 1)
+    return x, sc
+
+
 def build(cells, p, f, flip, w, h, groups, planes_on, n_scalars=N_SCALARS, with_dist=False, bands=None):
     """Input planes and scalars for a batch. `cells` is (B, N) int; `p` (B,) is 0 when snake 0 is "me", 1 otherwise; `f` holds the header columns."""
     B = cells.shape[0]
@@ -279,16 +310,7 @@ def build(cells, p, f, flip, w, h, groups, planes_on, n_scalars=N_SCALARS, with_
     x = torch.stack(planes, 1)[:, planes_on].float().reshape(B, -1)
     my_t = (terr == me_id).sum(1).float()
     en_t = (terr == en_id).sum(1).float()
-    ev = torch.where(p0, f["e0"], f["e1"]).float()
-    ft_my = torch.where(p0, f["ft0"], f["ft1"]).float()
-    ft_en = torch.where(p0, f["ft1"], f["ft0"]).float()
-    never = lambda t: torch.where(t == 0, torch.full_like(t, 20.0), t.clamp(max=20.0)) / 20.0
-    sc = torch.stack([
-        my_len / 50.0, en_len / 50.0, ((my_len - en_len) / 10.0).clamp(-3, 3),
-        torch.where(p0, f["hp0"], f["hp1"]).float() / 100.0, torch.where(p0, f["hp1"], f["hp0"]).float() / 100.0,
-        my_t / n, en_t / n, (my_t - en_t) / n, never(ft_my), never(ft_en),
-        (ev / UNIT_SCALE).clamp(-6, 6) / 6.0, f["nfood"].float() / 10.0,
-    ], 1)
+    sc = dense_numbers(p0, f, my_len, en_len, my_t, en_t, n)
     if n_scalars > N_SCALARS or with_dist:
         xs = (torch.arange(n, device=c.device) % w).float()
         ys = (torch.arange(n, device=c.device) // w).float()
@@ -357,7 +379,8 @@ class Net(nn.Module):
     def forward(self, x, sc):
         bk_all = self.bucket(sc) if (self.nb > 1 or self.linear) else None
         sc = sc[:, :self.ns]
-        a1 = (self.l1(x) + self.ls(sc)).clamp(0, 1)
+        first = x.fast.first_layer(self.l1.weight, self.l1.bias, x) if isinstance(x, fastcells.Sparse) else self.l1(x)
+        a1 = (first + self.ls(sc)).clamp(0, 1)
         if self.drop > 0 and self.training:                 # --dropout: only while training (validation, the export and the engine see all units)
             a1 = nn.functional.dropout(a1, self.drop, True)
         a2 = self.l2(a1).clamp(0, 1)
@@ -434,6 +457,7 @@ def main():
     ap.add_argument("--tree-only", action="store_true",
                     help="from a data file that holds tree samples (`gen --leaf`), use only the tree samples, not the game's own positions (files without any are used whole)")
     ap.add_argument("--val-every", type=int, default=25, help="every this many games, one goes to validation")
+    ap.add_argument("--no-fast", action="store_true", help="build dense inputs in torch instead of using fastcells.c (same mathematics, several times slower)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--bands", default="",
                     help="territory cells near the border (margin:T) or far from their owner (dist:T) get planes of their own, at no extra cost per cell (see parse_bands)")
@@ -479,10 +503,18 @@ def main():
         sealed_all = torch.cat([sealed_chunk(s) for s in range(0, len(a), 50000)])
         print(f"--sealed: the snakes are in separate rooms in {float(sealed_all.float().mean()) * 100:.1f}% of the positions ({time.time() - t0:.0f} s to find out)")
 
+    fast = None
+    if not a_.no_fast and dev == "cpu" and not a_.linear and not bands and a_.features == 1 and a_.hidden % 8 == 0:
+        fast = fastcells.load(a, w, h, planes_on)
+    print(f"inputs: {'lists of active cells (fastcells.c)' if fast else 'dense, in torch'}")
+
     def batch(idx, p, flip):
         idx_t = torch.as_tensor(idx, device=dev)
         f = view(a, idx, dev)
-        x, sc = build(unpack_cells(cells[idx_t], f["len0"], f["len1"]), p, f, flip, w, h, a_.groups, planes_on, n_scalars, a_.contact > 0, bands)
+        if fast:
+            x, sc = build_sparse(fast, idx, p, f, flip, w, h, a_.contact > 0)
+        else:
+            x, sc = build(unpack_cells(cells[idx_t], f["len0"], f["len1"]), p, f, flip, w, h, a_.groups, planes_on, n_scalars, a_.contact > 0, bands)
         if a_.sealed:
             sc = torch.cat([sc, sealed_all[idx_t][:, None].float()], 1)       # only the bucket choice reads this last column
         p0 = p == 0
