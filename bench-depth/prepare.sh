@@ -83,6 +83,7 @@ apply_variant() { # dir variant
     none) ;;
     no_hopeful) swap "$search" "if depth == 0 || !is_proven_loss(root.score, cfg) {" "if true {" ;;
     patch) patch -p1 -d "$d" --no-backup-if-mismatch < candidate.patch ;;
+    speed|eval) patch -p1 -d "$d" --no-backup-if-mismatch < "$2.patch" ;;
     rev_*) # the engine of an older commit (needs full git history); put it first in a combination
       rm -rf "${d:?}/crates/snake-domain" "${d:?}/crates/snake-ai"
       git -C .. archive "${2#rev_}" crates/snake-domain crates/snake-ai | tar -x -m -C "$d" ;; # -m: fresh mtimes, git archive stamps the commit time and cargo would reuse a stale build

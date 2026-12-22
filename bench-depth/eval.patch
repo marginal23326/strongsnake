@@ -1,0 +1,218 @@
+diff --git a/crates/snake-ai/src/bitboard.rs b/crates/snake-ai/src/bitboard.rs
+index a12ccd9..0b9f053 100644
+--- a/crates/snake-ai/src/bitboard.rs
++++ b/crates/snake-ai/src/bitboard.rs
+@@ -206,6 +206,8 @@ pub struct SearchContext<const W: usize, const N: usize>
+     pub width: u8,
+     pub height: u8,
+     pub valid_cells: BitBoard<W, N>,
++    /// The middle half of the board in each direction.
++    pub center: BitBoard<W, N>,
+     pub not_left_edge: BitBoard<W, N>,
+     pub not_right_edge: BitBoard<W, N>,
+ }
+@@ -228,10 +230,19 @@ impl<const W: usize, const N: usize> SearchContext<W, N>
+             }
+         }
+ 
++        let mut center = BitBoard::empty();
++        let h = height as usize;
++        for y in h / 4..h - h / 4 {
++            for x in w / 4..w - w / 4 {
++                center.set(y * w + x);
++            }
++        }
++
+         Self {
+             width: width as u8,
+             height: height as u8,
+             valid_cells: valid,
++            center,
+             not_left_edge: not_left,
+             not_right_edge: not_right,
+         }
+diff --git a/crates/snake-ai/src/config.rs b/crates/snake-ai/src/config.rs
+index 6ee7190..9ebb624 100644
+--- a/crates/snake-ai/src/config.rs
++++ b/crates/snake-ai/src/config.rs
+@@ -29,6 +29,26 @@ pub struct FoodCurveConfig {
+     pub exponent: f64,
+ }
+ 
++/// Eval terms about who is longer and what shape the territories have (`heuristics::shape_terms`), in score units.
++/// "Late" terms fade in with the share of the board the two bodies fill.
++#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
++#[serde(default)]
++pub struct ShapeConfig {
++    /// Being longer at all, late.
++    pub lead_late: i32,
++    /// Being at least two longer.
++    pub lead_two: i32,
++    /// Per cell of territory in the middle of the board, late.
++    pub center_late: i32,
++    /// Per segment-share a snake's territory falls short of its length while touching neither tail: early and late value.
++    pub no_tail_early: i32,
++    pub no_tail_late: i32,
++    /// Per ten turns of health missing to reach food with ten to spare.
++    pub hungry: i32,
++    /// Holding the larger room once the snakes can no longer reach each other.
++    pub sealed: i32,
++}
++
+ /// Evaluation scores. Outcomes must stay ordered loss < draw < 0 < win, and far above the weights. The trainer tunes the weights; `territory_control` is the unit.
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ pub struct ScoreConfig {
+@@ -45,6 +65,8 @@ pub struct ScoreConfig {
+     pub eat_urgency: i32,
+     pub territory_control: i32,
+     pub food: FoodCurveConfig,
++    #[serde(default)]
++    pub shape: ShapeConfig,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+@@ -76,7 +98,22 @@ impl Default for AiConfig {
+                     threshold: 46.612,
+                     exponent: 0.4783,
+                 },
++                shape: ShapeConfig::default(),
+             },
+         }
+     }
+ }
++
++impl Default for ShapeConfig {
++    fn default() -> Self {
++        Self {
++            lead_late: 5_000,
++            lead_two: 1_200,
++            center_late: 500,
++            no_tail_early: 4_000,
++            no_tail_late: 40_000,
++            hungry: 4_000,
++            sealed: 5_000,
++        }
++    }
++}
+diff --git a/crates/snake-ai/src/heuristics.rs b/crates/snake-ai/src/heuristics.rs
+index 053be16..8c9187f 100644
+--- a/crates/snake-ai/src/heuristics.rs
++++ b/crates/snake-ai/src/heuristics.rs
+@@ -2,7 +2,7 @@ use std::cell::RefCell;
+ 
+ use snake_domain::Point;
+ 
+-use crate::{bitboard::BitBoard, config::{AiConfig, FoodCurveConfig}, grid::Grid, model::AgentState, voronoi::{VoronoiResult, compute_voronoi_cells}};
++use crate::{bitboard::BitBoard, config::{AiConfig, FoodCurveConfig, ShapeConfig}, grid::Grid, model::AgentState, voronoi::{VoronoiResult, compute_voronoi_cells}};
+ 
+ /// Both snakes must be at least this long for a position to count as a dense tail race.
+ const DENSE_MIN_LEN: usize = 16;
+@@ -16,6 +16,9 @@ const CRAMP_WEIGHT: f64 = 100.0;
+ /// at 300. Above 100 the eval is no longer exactly antisymmetric (`harness asym` shows it).
+ const EN_PULL_PERCENT: f64 = 150.0;
+ 
++/// Share of the board the two bodies fill at which the late terms are at full weight.
++const LATE_FILL: f32 = 0.4;
++
+ /// Most turns of lead the food race counts either way, and the turn count standing for a flood that never reaches food.
+ const FOOD_RACE_CAP: i32 = 6;
+ const FOOD_RACE_NEVER: i32 = 20;
+@@ -121,7 +124,7 @@ fn evaluate_inner<const W: usize, const N: usize>(grid: &mut Grid<W, N>, me: &Ag
+ 
+     let mut score = me.body.len() as i32 * scores.length;
+ 
+-    let voronoi = eval_voronoi(grid, me, enemy).0;
++    let (voronoi, my_cells, enemy_cells) = eval_voronoi(grid, me, enemy);
+ 
+     score += (voronoi.my_count - voronoi.enemy_count) * unit;
+     let cramp = |count: i32, len: usize| (CRAMP_THRESHOLD - count as f64 / len as f64).max(0.0);
+@@ -165,5 +168,89 @@ fn evaluate_inner<const W: usize, const N: usize>(grid: &mut Grid<W, N>, me: &Ag
+         score += (theirs - mine).clamp(-FOOD_RACE_CAP, FOOD_RACE_CAP) * unit;
+     }
+ 
++    score += shape_terms(grid, me, enemy, &voronoi, &my_cells, &enemy_cells, &scores.shape);
+     score
+ }
++
++/// Turns of health a snake is short of reaching food with ten to spare, in tens.
++fn hunger(health: i32, food_turn: i32) -> f32 {
++    let turns = if food_turn > 0 { food_turn } else { 30 };
++    (turns + 10 - health).max(0) as f32 / 10.0
++}
++
++/// How far a snake's territory falls short of its length (as a share of it) when it touches neither tail: a region with no
++/// tail to follow will not open up again.
++fn tailless<const W: usize, const N: usize>(grid: &Grid<W, N>, snake: &AgentState, other: &AgentState, territory: &BitBoard<W, N>, cells: i32) -> f32 {
++    let short = 1.0 - cells as f32 / snake.body.len() as f32;
++    if short <= 0.0 {
++        return 0.0;
++    }
++    let head = snake.body.head();
++    let around = grid.ctx.expand_neighbors(*territory | BitBoard::with_bit(grid.idx(head.x, head.y)));
++    let touches = |tail: Point| around.get(grid.idx(tail.x, tail.y));
++    if touches(snake.body.last()) || touches(other.body.last()) { 0.0 } else { short }
++}
++
++/// Free cells each head can walk to, when no free cell can be walked to from both.
++fn sealed_rooms<const W: usize, const N: usize>(grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState) -> Option<(i32, i32)> {
++    let ctx = &grid.ctx;
++    let mut occupied = grid.occupied();
++    for snake in [me, enemy] {
++        if snake.health < 100 {
++            let tail = snake.body.last();
++            occupied.unset(grid.idx(tail.x, tail.y));
++        }
++    }
++    let free = ctx.valid_cells & !occupied;
++    let heads = [me.body.head(), enemy.body.head()].map(|p| BitBoard::<W, N>::with_bit(grid.idx(p.x, p.y)));
++    let mut seen = heads;
++    let mut front = heads;
++    while front[0].any() || front[1].any() {
++        for side in 0..2 {
++            front[side] = ctx.expand_neighbors(front[side]) & free & !seen[side];
++            seen[side] |= front[side];
++        }
++        if (seen[0] & seen[1] & free).any() {
++            return None;
++        }
++    }
++    Some(((seen[0] & !heads[0]).count_ones() as i32, (seen[1] & !heads[1]).count_ones() as i32))
++}
++
++#[allow(clippy::too_many_arguments)]
++fn shape_terms<const W: usize, const N: usize>(
++    grid: &Grid<W, N>,
++    me: &AgentState,
++    enemy: &AgentState,
++    voronoi: &VoronoiResult,
++    my_cells: &BitBoard<W, N>,
++    enemy_cells: &BitBoard<W, N>,
++    weights: &ShapeConfig,
++) -> i32 {
++    let (my_len, en_len) = (me.body.len() as i32, enemy.body.len() as i32);
++    let lead = my_len - en_len;
++    let late = ((my_len + en_len) as f32 / ((grid.width * grid.height) as f32 * LATE_FILL)).min(1.0);
++
++    let mut score = lead.signum() as f32 * weights.lead_late as f32 * late;
++    score += ((lead >= 2) as i32 - (lead <= -2) as i32) as f32 * weights.lead_two as f32;
++
++    let central = (*my_cells & grid.ctx.center).count_ones() as i32 - (*enemy_cells & grid.ctx.center).count_ones() as i32;
++    score += (central * weights.center_late) as f32 * late;
++
++    let no_tail = weights.no_tail_early as f32 + (weights.no_tail_late - weights.no_tail_early) as f32 * late;
++    score -= (tailless(grid, me, enemy, my_cells, voronoi.my_count) - tailless(grid, enemy, me, enemy_cells, voronoi.enemy_count)) * no_tail;
++
++    if grid.food.any() {
++        score -= (hunger(me.health, voronoi.my_food_turn) - hunger(enemy.health, voronoi.en_food_turn)) * weights.hungry as f32;
++    }
++
++    // Territories that do not touch may be rooms cut off from each other.
++    if (grid.ctx.expand_neighbors(*my_cells) & *enemy_cells).is_empty()
++        && let Some((mine, theirs)) = sealed_rooms(grid, me, enemy)
++    {
++        let spare = |room: i32, len: i32| (room - len).clamp(-20, 20);
++        score += ((spare(mine, my_len) - spare(theirs, en_len)).signum() * weights.sealed) as f32;
++    }
++
++    score as i32
++}
