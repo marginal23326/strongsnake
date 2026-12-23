@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Equal-depth strength test: two variants of the engine (prepare.sh builds them), both at the same fixed depth.
 
-  python3 run.py play --shard K [--workers 3] [--depth 8] [--boards 11x11,16x9] [--minutes 240]
+  python3 run.py play --shard K [--workers 0] [--depth 8] [--boards 11x11,16x9] [--minutes 240]
+                      [--threads-cand 1] [--threads-base 1]
   python3 run.py summarize DIR [--cand NAME --base NAME]
   python3 run.py analyze DIR [--max-turns N]
 
-`play` runs one worker process per core, each on its own seeds and board, until the time is up. Every seed is played twice
+`play` runs several worker processes (by default as many as the threads leave room for), each on its own seeds and board, until the time is up. Every seed is played twice
 with the sides swapped, so a result is a whole pair. `summarize` reads every PAIR line in DIR and prints markdown tables."""
 import argparse, glob, math, os, subprocess, sys
 
@@ -14,17 +15,42 @@ BIN = f"{HERE}/harness/target/release/harness"
 SEED_STRIDE = 100_000      # worker k plays seeds 1000 + k*SEED_STRIDE ..., so no two workers (or shards) share a seed
 
 
+def physical_cores(fallback):
+    """Distinct cores, not hyperthreads (Linux)."""
+    try:
+        cores, chip = set(), "0"
+        for line in open("/proc/cpuinfo"):
+            key, _, value = line.partition(":")
+            if key.strip() == "physical id":
+                chip = value.strip()
+            elif key.strip() == "core id":
+                cores.add((chip, value.strip()))
+        return len(cores) or fallback
+    except OSError:
+        return fallback
+
+
 def play(a):
+    # A game thinks for one side at a time, so a worker never runs more threads than the larger side has. One thread a side: 3
+    # workers, as always. More: only as many workers as have physical cores to themselves, so the threads do not wait for each
+    # other and ms/move means something (an equal-depth run is read for it, to pick the range of --depth-cand).
+    cores = physical_cores(os.cpu_count())
+    threads = max(a.threads_cand, a.threads_base)
+    workers = a.workers or (3 if threads == 1 else max(1, cores // threads))
+    setup = f"SETUP threads={a.threads_cand},{a.threads_base} cpus={os.cpu_count()} cores={cores} workers={workers}"
+    print(setup)
     boards = [tuple(b.split("x")) for b in a.boards.split(",")]   # trailing f / p: older fixed starts (see harness)
     os.makedirs(a.out, exist_ok=True)
     procs = []
-    for i in range(a.workers):
-        k = a.shard * a.workers + i
+    for i in range(workers):
+        k = a.shard * workers + i
         w, h = boards[k % len(boards)]
         path = f"{a.out}/w{k:03d}.txt"
         out = open(path, "w")
+        out.write(setup + "\n")
+        out.flush()
         cmd = [BIN, "match", str(1000 + k * SEED_STRIDE), str(a.max_pairs), w, h, str(a.max_turns),
-               "cand", str(a.depth_cand or a.depth), "base", str(a.depth), str(a.minutes * 60)]
+               "cand", f"{a.depth_cand or a.depth}@{a.threads_cand}", "base", f"{a.depth}@{a.threads_base}", str(a.minutes * 60)]
         procs.append((subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT), out, path))
     bad = 0
     for p, out, path in procs:
@@ -84,14 +110,25 @@ class Tally:
 def summarize(a):
     per_board, pooled = {}, Tally()
     files = sorted(glob.glob(f"{a.dir}/**/w*.txt", recursive=True))
+    setups = set()
     for fn in files:
         for line in open(fn):
+            if line.startswith("SETUP"):
+                setups.add(tuple(line.split()[1:]))
             if not line.startswith("PAIR"):
                 continue
             board = "x".join(line.split("|")[0].split()[2:4])
             per_board.setdefault(board, Tally()).add(line)
             pooled.add(line)
-    print(f"# Equal-depth strength test: A = {a.cand}, B = {a.base}\n")
+    # Result files without a SETUP line are from before there was one: one thread a side.
+    setups = [dict(f.split("=") for f in s) for s in sorted(setups)] or [{"threads": "1,1"}]
+    ta, tb = (int(t) for t in setups[0]["threads"].split(","))
+    plural = lambda n: f"{n} thread" + ("s" if n > 1 else "")
+    names = (a.cand, a.base) if (ta, tb) == (1, 1) else (f"{a.cand} ({plural(ta)})", f"{a.base} ({plural(tb)})")
+    print(f"# Equal-depth strength test: A = {names[0]}, B = {names[1]}\n")
+    if "cpus" in setups[0]:
+        hosts = sorted({f"{s['workers']} game(s) at a time on {s['cpus']} CPUs ({s['cores']} physical cores)" for s in setups})
+        print("Runners: " + "; ".join(hosts) + ".\n")
     print(f"{len(files)} worker files, {len(pooled.pair_scores)} seed pairs (each seed is two games with the sides swapped; "
           "the 95% interval is over pairs).\n")
     head = ("| | games | Elo A−B (95%) | ms/move A / B | depth A / B | verdict |\n"
@@ -101,7 +138,8 @@ def summarize(a):
     for board in sorted(per_board):
         print(per_board[board].row(board))
     odd = sum(1 for x in pooled.pair_scores if x != 0.5)
-    print(f"\nPairs not split 1-1: {odd} of {len(pooled.pair_scores)} (must be 0 for `none` against `none`).")
+    check = " (must be 0 for `none` against `none`)" if (ta, tb) == (1, 1) else ""  # threads are not deterministic
+    print(f"\nPairs not split 1-1: {odd} of {len(pooled.pair_scores)}{check}.")
 
 
 def analyze_endings(a):
@@ -276,9 +314,11 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("play")
     p.add_argument("--shard", type=int, default=0)
-    p.add_argument("--workers", type=int, default=3)
+    p.add_argument("--workers", type=int, default=0, help="games at a time; 0 = chosen from the thread counts and the machine")
     p.add_argument("--depth", type=int, default=8)
     p.add_argument("--depth-cand", default=None, help="depth of side A when it should differ: 7, or 7~8 for a time-matched mix of 7 and 8 (a random share of the moves at 8, set from the measured average times)")
+    p.add_argument("--threads-cand", type=int, default=1, help="search threads of side A")
+    p.add_argument("--threads-base", type=int, default=1, help="search threads of side B")
     p.add_argument("--boards", default="11x11,16x9")
     p.add_argument("--minutes", type=int, default=240, help="stop starting new pairs after this long")
     p.add_argument("--max-pairs", type=int, default=50000)

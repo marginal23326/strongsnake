@@ -6,7 +6,8 @@
 //!
 //! harness match <seed0> <pairs> <w> <h> <max_turns> <engineA> <depthA> <engineB> <depthB> <max_secs>
 //! (a depth is a number, or `7~8` for a time-matched mix: each move is searched at 8 with a probability that makes the side's average
-//! time per move equal its opponent's; the draw does not look at the position, see `Clock`)
+//! time per move equal its opponent's; the draw does not look at the position, see `Clock`. `@N` after a depth gives the side N search
+//! threads: `6@2`, `6~7@4`; without it, one)
 use std::time::Instant;
 
 #[cfg(not(no_asym))]
@@ -53,20 +54,20 @@ macro_rules! engine {
                 v.iter().map(|&(x, y)| Point { x, y }).collect()
             }
 
-            fn cfg(depth: usize) -> AiConfig {
+            fn cfg(depth: usize, threads: usize) -> AiConfig {
                 let mut c = AiConfig::default();
                 c.max_depth = depth;
-                c.runtime.threads = 1;
+                c.runtime.threads = threads;
                 c
             }
 
             pub fn warm(w: i32, h: i32, depth: usize) {
-                warm_up_runtime(w, h, &cfg(depth));
+                warm_up_runtime(w, h, &cfg(depth, 1));
             }
 
             /// Nodes the search needed for this position (the cost diagnostic, `harness cost`).
             pub fn nodes(me: &[(i32, i32)], me_hp: i32, en: &[(i32, i32)], en_hp: i32, food: &[(i32, i32)], w: i32, h: i32, depth: usize) -> (u8, u64) {
-                let c = cfg(depth);
+                let c = cfg(depth, 1);
                 let m = AgentState { body: FastBody::from_points(points(me)), health: me_hp };
                 let e = AgentState { body: FastBody::from_points(points(en)), health: en_hp };
                 let d = decide_move(m, e, &points(food), w, h, &c);
@@ -83,7 +84,14 @@ macro_rules! engine {
             /// the root score is a proven win (1), a proven loss (-1) or neither (0), and how far the score is below the top score.
             #[allow(clippy::too_many_arguments)]
             pub fn decide(me: &[(i32, i32)], me_hp: i32, en: &[(i32, i32)], en_hp: i32, food: &[(i32, i32)], w: i32, h: i32, depth: usize) -> (u8, usize, i8, i32) {
-                let c = cfg(depth);
+                decide_threaded(me, me_hp, en, en_hp, food, w, h, depth, 1)
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            pub fn decide_threaded(
+                me: &[(i32, i32)], me_hp: i32, en: &[(i32, i32)], en_hp: i32, food: &[(i32, i32)], w: i32, h: i32, depth: usize, threads: usize,
+            ) -> (u8, usize, i8, i32) {
+                let c = cfg(depth, threads);
                 let m = AgentState { body: FastBody::from_points(points(me)), health: me_hp };
                 let e = AgentState { body: FastBody::from_points(points(en)), health: en_hp };
                 let d = decide_move(m, e, &points(food), w, h, &c);
@@ -114,6 +122,7 @@ engine!(cand, snake_ai_cand, snake_domain_cand, none);
 struct DepthSpec {
     lo: usize,
     hi: usize,
+    threads: usize,
 }
 
 /// Thinking time per side (0 = A, 1 = B) and depth class (0 = lo, 1 = hi) so far, and the share of moves each side searches at `hi`.
@@ -168,10 +177,13 @@ impl Clock {
 }
 
 fn parse_depth(s: &str) -> DepthSpec {
-    match s.split_once('~') {
-        Some((lo, hi)) => DepthSpec { lo: lo.parse().unwrap(), hi: hi.parse().unwrap() },
-        None => DepthSpec { lo: s.parse().unwrap(), hi: s.parse().unwrap() },
-    }
+    let (s, threads) = match s.split_once('@') {
+        Some((s, n)) => (s, n.parse().unwrap()),
+        None => (s, 1),
+    };
+    assert!(threads > 0, "a side needs at least one thread");
+    let (lo, hi) = s.split_once('~').unwrap_or((s, s));
+    DepthSpec { lo: lo.parse().unwrap(), hi: hi.parse().unwrap(), threads }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -316,8 +328,8 @@ fn run(
             let depth = if hi { spec.hi } else { spec.lo };
             let t = Instant::now();
             let (code, reached, class, gap) = match eng {
-                Eng::Base => base::decide(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], &food, w, h, depth),
-                Eng::Cand => cand::decide(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], &food, w, h, depth),
+                Eng::Base => base::decide_threaded(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], &food, w, h, depth, spec.threads),
+                Eng::Cand => cand::decide_threaded(&bodies[i], hp[i], &bodies[1 - i], hp[1 - i], &food, w, h, depth, spec.threads),
             };
             let el = t.elapsed().as_secs_f64();
             clock.record(side, hi, el);
