@@ -94,7 +94,15 @@ jobs:
           for id in ${{ inputs.data_run }}; do
             ok=0
             for try in 1 2 3; do   # a transient network error must not kill a long training run
-              if gh run download "$id" -R "${{ github.repository }}" -p "data-*" -D "nn_data/$id"; then ok=1; break; fi
+              tmp=$(mktemp -d)
+              if gh run download "$id" -R "${{ github.repository }}" -p "data-*" -D "$tmp"; then
+                mkdir -p nn_data
+                rm -rf -- "nn_data/$id"
+                mv "$tmp" "nn_data/$id"
+                ok=1
+                break
+              fi
+              rm -rf -- "$tmp"
               sleep 30
             done
             [ "$ok" = 1 ]
