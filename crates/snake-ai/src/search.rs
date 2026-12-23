@@ -90,9 +90,29 @@ pub struct SearchContext<'a> {
     pub zobrist: &'a Zobrist,
     pub thread_id: usize,
     pub nodes_searched: u64,
+    /// Set by another thread to end this search.
+    pub stop: &'a std::sync::atomic::AtomicBool,
+    /// When the search has to end, if it is on a time budget.
+    pub deadline: Option<std::time::Instant>,
+    /// The search was ended early: everything it is still returning, except finished root moves, means nothing.
+    pub aborted: bool,
+    /// The move the root tries first: the previous iteration's best.
+    pub root_first: Option<Direction>,
 }
 
+/// Nodes between two looks at the stop flag and the clock (a power of two).
+const STOP_POLL_NODES: u64 = 512;
+
 impl SearchContext<'_> {
+    /// The first iteration is never ended, so there is always a move to play.
+    #[inline(never)]
+    fn poll_stop(&mut self) -> bool {
+        if self.root_depth > 1 && (self.stop.load(std::sync::atomic::Ordering::Relaxed) || self.deadline.is_some_and(|d| std::time::Instant::now() >= d)) {
+            self.aborted = true;
+        }
+        self.aborted
+    }
+
     /// An entry from an earlier iteration that spent more quiescence extensions on its way to the position than
     /// this search has spent only saw the position with a smaller extension budget, so its score looks less far
     /// ahead than a fresh search would. Its moves still seed the move ordering; only its score is refused.
@@ -570,6 +590,9 @@ fn worst_case_reply<const W: usize, const N: usize>(
                     ctx,
                 );
                 unmake_turn(grid, me, enemy, undo);
+                if ctx.aborted {
+                    break;
+                }
                 apply_bonus(child.score, bonus, cfg)
             }
         };
@@ -639,6 +662,9 @@ pub fn prefer_hopeful_move<const W: usize, const N: usize>(
                         ctx,
                     );
                     unmake_turn(grid, me, enemy, undo);
+                    if ctx.aborted {
+                        return None;
+                    }
                     let points = if is_proven_loss(child.score, cfg) {
                         0
                     } else if child.score == cfg.scores.draw {
@@ -681,8 +707,11 @@ pub fn search_root<const W: usize, const N: usize>(
     ctx: &mut SearchContext<'_>,
 ) -> RootSearch {
     let mut depth = 1;
+    let mut completed: Option<RootSearch> = None;
+    let only_move = ctx.deadline.is_some() && get_safe_neighbors(grid, me, enemy).count < 2;
     loop {
         ctx.root_depth = depth;
+        ctx.root_first = completed.as_ref().and_then(|c| c.result.mv).map(|m| m.dir);
         let result = search(
             grid,
             me,
@@ -696,11 +725,27 @@ pub fn search_root<const W: usize, const N: usize>(
             },
             ctx,
         );
+        if ctx.aborted
+            && let Some(mut last) = completed.take()
+        {
+            // The previous best went first, so whatever finished best in this iteration is at least as good at the new depth.
+            // Helpers try the root moves in another order, but their results are thrown away.
+            if ctx.thread_id == 0 && result.mv.is_some() {
+                last.result.mv = result.mv;
+                last.result.score = result.score;
+            }
+            ctx.root_depth = last.depth;
+            return last;
+        }
         let forced_win = result.score > 0 && is_decided(result.score, ctx.cfg);
-        if depth >= max_depth || forced_win {
+        // On a time budget there is nothing more to learn from a position that is already lost or has only one move.
+        let settled = ctx.deadline.is_some() && depth >= 2 && (only_move || is_proven_loss(result.score, ctx.cfg));
+        if depth >= max_depth || forced_win || settled {
             return RootSearch { result, depth };
         }
-        depth = if depth + 2 == max_depth { max_depth } else { depth + 1 };
+        completed = Some(RootSearch { result, depth });
+        // At a fixed depth the second to last iteration is skipped; on a time budget any iteration may be the last one.
+        depth = if depth + 2 == max_depth && ctx.deadline.is_none() { max_depth } else { depth + 1 };
     }
 }
 
@@ -721,6 +766,10 @@ pub fn search<const W: usize, const N: usize>(
     } = frame;
 
     ctx.nodes_searched += 1;
+    if ctx.nodes_searched & (STOP_POLL_NODES - 1) == 0 && ctx.poll_stop() {
+        // Every caller looks at `aborted` and unwinds.
+        return SearchResult::leaf(0);
+    }
 
     let original_alpha = alpha;
     let tt_entry = ctx.tt.get(current_hash);
@@ -796,13 +845,8 @@ pub fn search<const W: usize, const N: usize>(
 
     let my_head = me.body.head();
     let en_head = enemy.body.head();
-    order_moves(
-        &mut my_moves,
-        grid,
-        my_head,
-        &ctx.history_table[0],
-        tt_entry.and_then(|e| e.get_direction()),
-    );
+    let hint = ctx.root_first.filter(|_| is_root).or_else(|| tt_entry.and_then(|e| e.get_direction()));
+    order_moves(&mut my_moves, grid, my_head, &ctx.history_table[0], hint);
     order_moves(
         &mut replies,
         grid,
@@ -863,6 +907,10 @@ pub fn search<const W: usize, const N: usize>(
             }
         };
 
+        if ctx.aborted {
+            break;
+        }
+
         if is_root && ctx.collect_root_children {
             child_records.push(RootChildRecord {
                 mv,
@@ -883,6 +931,15 @@ pub fn search<const W: usize, const N: usize>(
             cut_at = Some(i);
             break;
         }
+    }
+
+    if ctx.aborted {
+        // Only the root reads this, and only for moves that were searched in full.
+        return SearchResult {
+            score: best_score,
+            mv: (best_score > SCORE_MIN).then_some(best_move),
+            children: child_records,
+        };
     }
 
     let history_bonus = (depth * depth) as i32;

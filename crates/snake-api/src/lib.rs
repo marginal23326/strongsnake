@@ -19,6 +19,8 @@ pub struct ParsedMoveRequest {
     pub food: Vec<Point>,
     pub snakes: Vec<Snake>,
     pub you_id: String,
+    /// The time the caller allows for the answer (`game.timeout`), if it says.
+    pub timeout_ms: Option<u64>,
 }
 
 pub fn normalize_api_type(value: Option<&str>) -> ApiFlavor {
@@ -69,6 +71,7 @@ fn parse_standard(body: &Value) -> Result<ParsedMoveRequest> {
         food,
         snakes,
         you_id,
+        timeout_ms: body.get("game").and_then(|g| g.get("timeout")).and_then(Value::as_u64),
     })
 }
 
@@ -106,6 +109,7 @@ fn parse_legacy(body: &Value) -> Result<ParsedMoveRequest> {
         food: food_points,
         snakes,
         you_id,
+        timeout_ms: body.get("game").and_then(|g| g.get("timeout")).and_then(Value::as_u64),
     })
 }
 

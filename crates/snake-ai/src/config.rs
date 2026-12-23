@@ -6,6 +6,14 @@ pub struct RuntimeConfig {
     pub threads: usize,
     /// Transposition table size in MiB. `0` means auto (depth-based sizing).
     pub hash_mb: usize,
+    /// Time budget per move in milliseconds: the search deepens until it runs out (or reaches `max_depth`). `0` means no budget:
+    /// every move is searched to `max_depth`.
+    #[serde(default)]
+    pub move_time_ms: u64,
+    /// Server only. When set, each request's `move_time_ms` is its own timeout minus this margin (network and serialisation).
+    /// `0` leaves `move_time_ms` as configured.
+    #[serde(default)]
+    pub time_margin_ms: u64,
 }
 
 impl RuntimeConfig {
@@ -18,6 +26,8 @@ impl Default for RuntimeConfig {
         Self {
             threads: Self::DEFAULT_THREADS,
             hash_mb: Self::DEFAULT_HASH_MB,
+            move_time_ms: 0,
+            time_margin_ms: 0,
         }
     }
 }

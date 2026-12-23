@@ -1,6 +1,7 @@
 use std::cell::RefCell;
-use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError, mpsc};
+use std::time::{Duration, Instant};
 
 use snake_domain::{Direction, Point};
 
@@ -35,12 +36,10 @@ thread_local! {
     static BRAIN_MEM: RefCell<BrainMemory> = const { RefCell::new(BrainMemory { zobrist: None, max_grid: 0 }) };
 }
 
-static GLOBAL_TT: OnceLock<RwLock<TranspositionTable>> = OnceLock::new();
+/// Tables not in use. Each search takes one for itself, so searches running at the same time (a server playing several
+/// games) never wait for each other; one search at a time always gets the same table back.
+static SPARE_TTS: Mutex<Vec<Arc<TranspositionTable>>> = Mutex::new(Vec::new());
 static WORKER_POOL: OnceLock<Mutex<WorkerPool>> = OnceLock::new();
-
-fn get_tt() -> &'static RwLock<TranspositionTable> {
-    GLOBAL_TT.get_or_init(|| RwLock::new(TranspositionTable::new(1 << 22)))
-}
 
 fn get_worker_pool() -> &'static Mutex<WorkerPool> {
     WORKER_POOL.get_or_init(|| Mutex::new(WorkerPool::new()))
@@ -97,12 +96,17 @@ fn get_or_init_zobrist(cols: i32, rows: i32) -> Option<Arc<Zobrist>> {
     })
 }
 
-#[inline]
-fn prepare_tt_for_search(cfg: &AiConfig) {
-    let tt_size = resolve_tt_entries(cfg);
-    let tt_lock = get_tt();
-    let mut tt_write = tt_lock.write().unwrap();
-    tt_write.prepare_for_search(tt_size);
+/// A table of this search's own, emptied (by generation) and sized for it.
+fn take_tt(cfg: &AiConfig) -> Arc<TranspositionTable> {
+    let mut tt = SPARE_TTS.lock().unwrap().pop().unwrap_or_else(|| Arc::new(TranspositionTable::new(1 << 22)));
+    Arc::get_mut(&mut tt)
+        .expect("a spare table has no other owner")
+        .prepare_for_search(resolve_tt_entries(cfg));
+    tt
+}
+
+fn return_tt(tt: Arc<TranspositionTable>) {
+    SPARE_TTS.lock().unwrap().push(tt);
 }
 
 #[inline]
@@ -133,6 +137,10 @@ struct SearchTask<const W: usize, const N: usize> {
     initial_hash: u64,
     grid_size: usize,
     max_depth: usize,
+    tt: Arc<TranspositionTable>,
+    /// Raised by the main thread when it is done, to end the helpers.
+    stop: Arc<AtomicBool>,
+    deadline: Option<Instant>,
 }
 
 struct WorkerResult {
@@ -240,26 +248,35 @@ fn execute_search_task<const W: usize, const N: usize>(
 
     reset_worker_state(history, task.grid_size);
 
-    let tt_guard = get_tt().read().unwrap();
     let mut search_ctx = SearchContext {
         root_depth: 0,
         collect_root_children: task.build_debug && thread_id == 0,
         history_table: history,
         cfg: &task.cfg,
-        tt: &tt_guard,
+        tt: &task.tt,
         zobrist: task.zobrist.as_ref(),
         thread_id,
         nodes_searched: 0,
+        stop: &task.stop,
+        deadline: task.deadline,
+        aborted: false,
+        root_first: None,
     };
+
+    // Helpers only feed the shared table: they keep deepening until the main thread is done.
+    let max_depth = if thread_id == 0 { task.max_depth } else { task.max_depth.saturating_add(8) };
 
     let mut root = search_root(
         &mut task.grid,
         &mut task.me,
         &mut task.enemy,
         task.initial_hash,
-        task.max_depth,
+        max_depth,
         &mut search_ctx,
     );
+    if thread_id == 0 {
+        task.stop.store(true, Ordering::Relaxed);
+    }
 
     if thread_id == 0
         && let Some(mv) = prefer_hopeful_move(
@@ -326,7 +343,7 @@ fn fallback_move<const W: usize, const N: usize>(grid: &Grid<W, N>, me: &AgentSt
 
 pub fn warm_up_runtime(cols: i32, rows: i32, cfg: &AiConfig) {
     let _ = get_or_init_zobrist(cols, rows);
-    prepare_tt_for_search(cfg);
+    return_tt(take_tt(cfg));
 }
 
 trait IntoWorkerTask {
@@ -418,7 +435,8 @@ where
     let zobrist = get_or_init_zobrist(cols, rows).unwrap();
     let initial_hash = zobrist.compute_hash(&grid, &me, &enemy);
 
-    prepare_tt_for_search(cfg);
+    let deadline = (cfg.runtime.move_time_ms > 0).then(|| started + Duration::from_millis(cfg.runtime.move_time_ms));
+    let tt = take_tt(cfg);
     let num_threads = resolve_thread_count(cfg);
     let base_task = SearchTask {
         build_debug,
@@ -430,16 +448,29 @@ where
         initial_hash,
         grid_size,
         max_depth: cfg.max_depth,
+        tt: tt.clone(),
+        stop: Arc::new(AtomicBool::new(false)),
+        deadline,
     };
 
-    let (primary_root, mut aggregated_stats) = if num_threads <= 1 {
+    // The pool belongs to one search at a time; another one running at the same moment searches on its own thread instead of
+    // waiting for it.
+    let pool = if num_threads > 1 {
+        match get_worker_pool().try_lock() {
+            Ok(pool) => Some(pool),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    } else {
+        None
+    };
+    let (primary_root, mut aggregated_stats) = if let Some(mut pool) = pool {
+        let worker_task = base_task.into_worker_task();
+        pool.run(num_threads, &worker_task)
+    } else {
         let mut history = [Vec::new(), Vec::new()];
         let worker_result = execute_search_task(0, base_task, &mut history);
         (worker_result.root, worker_result.stats)
-    } else {
-        let mut pool = get_worker_pool().lock().unwrap();
-        let worker_task = base_task.clone().into_worker_task();
-        pool.run(num_threads, &worker_task)
     };
 
     accumulate_perf_stats(&mut aggregated_stats, &pre_worker_stats);
@@ -450,7 +481,6 @@ where
     let score = result.score;
     let root_children = result.children;
     let pv = if build_debug {
-        let tt_guard = get_tt().read().unwrap();
         result.mv.map_or_else(Vec::new, |root_move| {
             reconstruct_pv(
                 grid.clone(),
@@ -459,13 +489,14 @@ where
                 initial_hash,
                 root_move,
                 depth,
-                &tt_guard,
+                &tt,
                 zobrist.as_ref(),
             )
         })
     } else {
         Vec::new()
     };
+    return_tt(tt);
 
     let mut log = format!("Score: {}", score);
     if build_debug && root_children.is_empty() {

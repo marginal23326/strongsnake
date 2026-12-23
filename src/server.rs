@@ -9,7 +9,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use snake_ai::model::FastBody;
-use snake_ai::{AgentState, AiConfig, decide_move};
+use snake_ai::{AgentState, AiConfig, decide_move, warm_up_runtime};
 use snake_api::parse_move_request;
 use snake_domain::Direction;
 use tokio::{net::TcpListener, sync::RwLock};
@@ -28,9 +28,12 @@ pub async fn run_server_with_shutdown<F>(addr: SocketAddr, config: AiConfig, shu
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    // Allocate the search table now rather than inside the first move's time limit.
+    warm_up_runtime(11, 11, &config);
     let state = ServerState {
         config: Arc::new(RwLock::new(config)),
     };
+
 
     let app = Router::new()
         .route("/move", post(handle_move))
@@ -78,7 +81,12 @@ async fn handle_move(State(state): State<ServerState>, Json(body): Json<Value>) 
         return Json(json!({ "move": "up" }));
     };
 
-    let cfg = state.config.read().await.clone();
+    let mut cfg = state.config.read().await.clone();
+    if cfg.runtime.time_margin_ms > 0
+        && let Some(timeout) = parsed.timeout_ms
+    {
+        cfg.runtime.move_time_ms = timeout.saturating_sub(cfg.runtime.time_margin_ms).max(1);
+    }
     let me = AgentState {
         body: FastBody::from_points(you.body.iter().copied()),
         health: you.health,

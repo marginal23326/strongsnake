@@ -26,6 +26,9 @@ use crate::{
     },
 };
 
+/// Depth cap when the server searches by the clock.
+const TIMED_MAX_DEPTH: usize = 64;
+
 const TEST_DEPTHS_USAGE: &str = "`snake-app test --depths <LIST>`";
 
 #[derive(Debug, Parser)]
@@ -78,6 +81,10 @@ enum Command {
         port: u16,
         #[arg(long, value_parser = parse_positive_usize)]
         depth: Option<usize>,
+        /// Search each move for as long as the request's timeout allows, keeping this many milliseconds spare (network round
+        /// trip included). Without it every move is searched to a fixed depth.
+        #[arg(long, value_parser = parse_positive_usize)]
+        time_margin_ms: Option<usize>,
     },
     Test(TestCliArgs),
     Arena(ArenaCliArgs),
@@ -362,8 +369,15 @@ fn main() -> Result<()> {
             #[cfg(not(feature = "gui"))]
             bail!("this build has no GUI; rebuild with `--features gui` to open the window, or pass a command (see --help)")
         }
-        Some(Command::Server { host, port, depth }) => {
+        Some(Command::Server { host, port, depth, time_margin_ms }) => {
             apply_depth_override(&mut base_cfg, cli.depth, depth);
+            if let Some(margin) = time_margin_ms {
+                base_cfg.runtime.time_margin_ms = margin as u64;
+                // The clock ends the search; a depth given on the command line still caps it.
+                if cli.depth.or(depth).is_none() {
+                    base_cfg.max_depth = TIMED_MAX_DEPTH;
+                }
+            }
             let addr = SocketAddr::from_str(&format!("{host}:{port}"))?;
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             rt.block_on(run_server(addr, base_cfg))?;
