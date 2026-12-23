@@ -9,6 +9,7 @@ import re, sys
 
 FIELDS = {  # name -> (regex of the line's left part, is_float)
     "length": (r"length: ", False),
+    "draw": (r"draw: ", False),
     "eat": (r"eat_reward: ", False),
     "urg": (r"eat_urgency: ", False),
     "terr": (r"territory_control: ", False),

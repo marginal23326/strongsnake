@@ -16,12 +16,14 @@
 #   cdist_<N>    the contact extension fires for heads within N steps instead of 2 (the distance is always even; only even N differ)
 #   dense_min_<N>  the quiescence extension runs when both snakes are at least N long (the engine: 16)
 #   scale_<weight>_<pct>  one default weight of AiConfig at <pct>% of its value (bench-depth/weight_variants.py): weights are
-#                length, eat, urg (eat_urgency), terr, fint, fthr, fexp (food curve); e.g. scale_terr_140. Same depth, same cost.
+#                length, eat, urg (eat_urgency), terr, fint, fthr, fexp (food curve), draw (score of a draw); e.g. scale_terr_140.
+#                Same depth, same cost.
 #   set_<weight>_<value>  one default weight set to that value (trainer results). Same depth, same cost.
 #   rev_<sha>    the engine (snake-ai, snake-domain) of that commit, e.g. rev_2bf6527; first in a combination. Needs full git
 #                history. Use it for `cand` only: the harness plays the games with `base`'s rules (start rules etc.), which
 #                an older commit does not have. The harness is built without the asym diagnostic when one is used.
 #   lmr_mild     mild late-move reductions (bench-depth/search_variants.py explains it)
+#   forced_<N>, nomove  forced-move extension at the leaves (bench-depth/search_variants.py explains it); changes play, about 1.05x nodes
 #   parity, parity_all, tail_<K>, ratio_<K>  territory-term ideas from other strong snakes (checkerboard-usable cells, tail control,
 #                space as a share; bench-depth/territory_variants.py explains them); change play, no cost to speak of
 #   parity_sealed, sealed_<P>  the same family, for positions where the snakes are already in separate rooms (checkerboard-usable cells
@@ -99,7 +101,7 @@ apply_variant() { # dir variant
       IFS=_ read -r _ w val <<< "$2"
       python3 weight_variants.py "$d/crates/snake-ai/src/config.rs" "$w" "$val" set ;;
     food_fade_*|en_pull_*|no_cramp|cramp_scale_*|cramp_c_*) python3 eval_variants.py "$d/crates/snake-ai/src/heuristics.rs" "$2" ;;
-    lmr_mild) python3 search_variants.py "$d/crates/snake-ai/src" "$2" ;;
+    lmr_mild|nomove|forced_*) python3 search_variants.py "$d/crates/snake-ai/src" "$2" ;;
     parity|parity_all|parity_sealed|sealed_*|tail_*|ratio_*) python3 territory_variants.py "$d/crates/snake-ai/src" "$2" ;;
     fill|fill_*) python3 fill_variants.py "$d/crates/snake-ai/src" "$2" ;;
     edges_*|core_*) python3 shape_variants.py "$d/crates/snake-ai/src" "$2" ;;
