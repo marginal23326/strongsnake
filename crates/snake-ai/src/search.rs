@@ -1,5 +1,3 @@
-use std::cmp::Reverse;
-
 use snake_domain::{Direction, Point};
 
 use crate::{
@@ -142,22 +140,6 @@ impl MoveList {
     }
     fn as_mut_slice(&mut self) -> &mut [SearchMove] {
         &mut self.moves[..self.count]
-    }
-
-    /// Stable sort on a key computed once per move (there are at most four moves, so no allocation).
-    fn sort_by_cached_key<K: Ord + Copy>(&mut self, mut key: impl FnMut(&SearchMove) -> K) {
-        let mut keys: [Option<K>; 4] = [None; 4];
-        for (slot, mv) in keys.iter_mut().zip(self.as_slice()) {
-            *slot = Some(key(mv));
-        }
-        for i in 1..self.count {
-            let mut j = i;
-            while j > 0 && keys[j - 1] > keys[j] {
-                keys.swap(j - 1, j);
-                self.moves.swap(j - 1, j);
-                j -= 1;
-            }
-        }
     }
 }
 
@@ -489,25 +471,48 @@ pub fn reconstruct_pv<const W: usize, const N: usize>(
 }
 
 fn order_moves<const W: usize, const N: usize>(moves: &mut MoveList, grid: &Grid<W, N>, head: Point, history: &[i32], hint: Option<Direction>) {
+    if moves.count < 2 {
+        return;
+    }
     let head_idx = grid.idx(head.x, head.y);
-    // One pass over the food serves every move (the index to coordinate division is the expensive part), kept by direction.
-    let mut food_dists = [1000; 4];
-    let mut food = grid.food;
-    while let Some(idx) = food.pop_first() {
-        let food_cell = Point {
-            x: (idx as i32) % grid.width,
-            y: (idx as i32) / grid.width,
-        };
-        for m in moves.as_slice() {
-            let d = &mut food_dists[m.dir_int];
-            *d = (*d).min(manhattan(m.cell(), food_cell));
+    // One integer per move, smallest first: the hint, then the larger history, then the nearer food, then the centre.
+    let mut keys = [0u64; 4];
+    let mut tied = false;
+    for i in 0..moves.count {
+        let m = &moves.moves[i];
+        let history = (i32::MAX as i64 - history[head_idx * 4 + m.dir_int] as i64) as u64;
+        let key = ((Some(m.dir) != hint) as u64) << 56 | history << 22;
+        tied |= keys[..i].contains(&key);
+        keys[i] = key;
+    }
+    // The food distance only matters between moves level on the hint and history, which is the rare case.
+    if tied {
+        // One pass over the food serves every move (the index to coordinate division is the expensive part).
+        let mut food_dists = [1000; 4];
+        let mut food = grid.food;
+        while let Some(idx) = food.pop_first() {
+            let food_cell = Point {
+                x: (idx as i32) % grid.width,
+                y: (idx as i32) / grid.width,
+            };
+            for (d, m) in food_dists.iter_mut().zip(moves.as_slice()) {
+                *d = (*d).min(manhattan(m.cell(), food_cell));
+            }
+        }
+        for i in 0..moves.count {
+            let m = &moves.moves[i];
+            let center_dist = ((2 * m.x - grid.width).abs() + (2 * m.y - grid.height).abs()) as u64;
+            keys[i] |= (food_dists[i] as u64) << 11 | center_dist;
         }
     }
-    moves.sort_by_cached_key(|m| {
-        let food_dist = food_dists[m.dir_int];
-        let center_dist = (2 * m.x - grid.width).abs() + (2 * m.y - grid.height).abs();
-        (Some(m.dir) != hint, Reverse(history[head_idx * 4 + m.dir_int]), food_dist, center_dist)
-    });
+    for i in 1..moves.count {
+        let mut j = i;
+        while j > 0 && keys[j - 1] > keys[j] {
+            keys.swap(j - 1, j);
+            moves.moves.swap(j - 1, j);
+            j -= 1;
+        }
+    }
 }
 
 /// The eat reward, `depth` being the plies still to search below the move (the reward is larger the earlier the eat).
@@ -556,19 +561,15 @@ fn worst_case_reply<const W: usize, const N: usize>(
     let mut buf = [query.replies[0]; 4];
     let n = query.replies.len();
     buf[..n].copy_from_slice(query.replies);
-    // Loss, draw, continue, win for me; only the reply onto my own cell can differ from "continue" without a search.
-    let rank = |r: &SearchMove| {
-        if r.cell() != query.my_mv.cell() {
-            return 2;
+    // Only the reply onto my own cell can be decided without a search: it goes first when it beats or draws me, last
+    // when it loses to me.
+    if let Some(i) = buf[..n].iter().position(|r| r.cell() == query.my_mv.cell()) {
+        match resolve_turn(grid, me, enemy, query.my_mv, buf[i]) {
+            TurnOutcome::Loss | TurnOutcome::Draw => buf[..=i].rotate_right(1),
+            TurnOutcome::Win => buf[i..n].rotate_left(1),
+            TurnOutcome::Continue => {}
         }
-        match resolve_turn(grid, me, enemy, query.my_mv, *r) {
-            TurnOutcome::Loss => 0,
-            TurnOutcome::Draw => 1,
-            TurnOutcome::Continue => 2,
-            TurnOutcome::Win => 3,
-        }
-    };
-    buf[..n].sort_by_key(rank);
+    }
     for &reply in &buf[..n] {
         let outcome = resolve_turn(grid, me, enemy, query.my_mv, reply);
         let score = match outcome_score(outcome, query.node_depth, cfg) {
