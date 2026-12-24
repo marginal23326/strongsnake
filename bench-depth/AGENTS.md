@@ -1,0 +1,95 @@
+# bench-depth: measuring and training the engine
+
+For AI agents working on this repo. Everything that costs real CPU runs on GitHub Actions (20 runners x 3 workers per job); the owner
+dispatches the runs and pastes the summaries back.
+
+## Working with the owner
+
+- Deliver changes as patches that pass `git apply --check --whitespace=nowarn` on a fresh clone of the latest `main`. The owner commits.
+- Do not run benches, data generation or real training locally; only tiny smoke tests.
+- The owner uses PowerShell on Windows. Variable names there ignore case (`$r` and `$R` are one variable).
+- Say for every change whether it changes play. Byte-identical output is not required when something else is stronger.
+- Goal: the strongest engine, and a training set that gets the same result from much less data. Weight tuning and picking lucky seeds come last.
+
+## Map
+
+| | |
+|---|---|
+| `prepare.py` | builds `cand/` and `base/` (two copies of `crates/` with variants applied); the header lists the variant forms |
+| `harness/` | the Rust program: `match` (play), `gen` (training data), `cost` (nodes and ns per node). `key=value` arguments, see `src/main.rs` |
+| `run.py` | runs `match` workers, and turns their `PAIR` lines into the summary tables |
+| `patches/` | variants that are more than a constant: `patches/<name>.patch` is the variant `<name>` |
+| `nn/nn.rs` | the engine side of the learned eval (copied into the engine by `prepare.py`) |
+| `nn/train.py`, `fastcells.{py,c}` | the trainer. The features are defined in all of `nn.rs`, `train.py` and `fastcells.c`: change them together |
+| `nn/gen.py`, `resolve_data.py`, `datasets.txt` | data generation; names of data runs and their download |
+| `nn/score.py` | scores nets on a yardstick data set in minutes |
+| `nn/weights/<tag>/` | committed nets, used as `nn@<tag>`: `first` (the first one), `t5it2all`, `t6canon` (the current base) |
+| `spsa.py`, `tune/` | tunes eval weights on game results (`spsa.yml` applies `patches/eval.patch` first) |
+
+Workflows (`.github/workflows/`): `nn-data` (positions) -> `nn-exp` (= `nn-train` + `bench-depth`); `nn-score`, `cost-diag`, `spsa`.
+`trainer.yml` belongs to the engine's own trainer (`src/services/trainer`), not to this folder.
+
+## Commands
+
+```powershell
+$repo = "marginal23326/strongsnake"
+# bench a variant against the engine
+gh workflow run bench-depth.yml -R $repo -f depth=5 -f cand=const_CONTACT_DISTANCE_4 -f base=none
+# data (the defaults are the current recipe), then a net trained on named data and benched against the base
+gh workflow run nn-data.yml -R $repo -f name=sh9 -f boards=16x9
+gh workflow run nn-exp.yml -R $repo -f name=t9a -f data="std sh9" -f train_args="--near 3"
+# keep a net that won (then commit its folder)
+.\bench-depth\nn\keep.ps1 t9a
+```
+
+Smoke test locally (Linux, seconds):
+
+```bash
+cd bench-depth && CAND=nn@t6canon python3 prepare.py && cargo build --release --manifest-path harness/Cargo.toml
+./harness/target/release/harness match seed=1 pairs=2 board=11x11 turns=1500 a=cand:3 b=base:3 secs=60
+(cd cand && cargo test --release -p snake-ai-cand nn)     # parity: the engine computes what train.py computed (the nets' .test files)
+```
+
+## Reading results
+
+- One bench is noisy, about +-10 Elo. Decide on the interval, and repeat or lengthen a run before trusting a small gain. Both boards
+  (11x11, 16x9) are reported; a change can help one and hurt the other.
+- `depth=N` compares at equal depth. A variant that costs time per node needs `depth_cand=N~M` (a time-matched mix); `cost-diag` says
+  whether it does.
+- The first line of an `nn-exp` summary says which data and options made the net.
+- Validation loss is for watching one run. It does not compare across data mixes, and it goes flat long before strength does.
+
+## Data
+
+- A data run is found by the title `data <name> | ...` and an experiment by `exp <name> | ...`; renaming `nn-data.yml`, `nn-exp.yml` or their
+  `run-name` breaks `resolve_data.py`, `keep.ps1` and `nn-score.yml`.
+- GitHub deletes artifacts (the training data) after 90 days by default. Data that matters has to be kept elsewhere or made again.
+- Seeds differ by data run number, and `train.py` drops repeated positions.
+- The teacher's score is a leaf eval plus the eat rewards on its line (`teacher_eat`).
+- When another net becomes the base: change the defaults of `nn-exp` `base` and `nn-data` `engine`.
+- A running or queued workflow uses the commit it was dispatched at, so changing `main` does not disturb it.
+
+## Already tried
+
+Net training, Elo against `t5it2all` at depth 4 (all / 11x11 / 16x9), 2026-12; a plain retrain, the control, scored +14 / -1 / +34:
+
+- `--canon`: +48 / +31 / +73. Adopted (`t6canon`).
+- Shared "factorised" first-layer weights: -39 / -52 / -21. Dropped.
+- Half the data: -9. Half the data with twice the epochs: +8. Training is limited by steps, not by data.
+- Warm start (`--init`, 3 data sets, 2 epochs): +9. Labels from the playing search (`--label score`): +12. One side's labels (`--one-side`):
+  +12. Without `mix`: +15. Two depth-2 11x11 sets: +12. All about the control: cheaper data costs little or nothing measurable.
+- Under test on 2026-12-23: `--canon-diag`, `--near 3/5`, 12 epochs, `--lr 2e-3`, newer data.
+- The best values of `--lr`, `--lam`, `--label-temp`, `--buckets`, `--contact`, `--tree-keep` are noted in `train.py --help`.
+- Depth-3 self-play added to the data: 16x9 +21, 11x11 -11.
+
+Search and eval (Elo against the engine of that day):
+
+- Landed: enemy food pull at 150 (+7.5; 100 and 200 about the same, 300 nothing); contact extension at distance 2, first extension of a line
+  only (+6); ordering with clash hint and history malus (+2 to +3).
+- Not better: contact extension with two plies (+3), distance 4 (-5), in every position (-1 at equal time), only when not longer (-1),
+  next to food (-5); narrower root window (K=40 and below cost more nodes than they save); convex room term (+1.5); food-on-territory (-6),
+  food race (+2); enemy length against me (0).
+
+Removed from the code (find them in git history): trainer options `--linear --bands --lead --sealed --features --groups --td --loss-exp
+--dropout --init-out --teach-scale --factor --hidden2 --tree-only --keep`, the eval, territory, shape and fill-solver variants, late move
+reductions, weak-side data, the asymmetry and per-commit cost tools, the lost-position and proven-result reports.

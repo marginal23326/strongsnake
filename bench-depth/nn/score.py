@@ -20,8 +20,7 @@ def outputs(path, a, cells, w, h, chunk=20000):
     """The engine's evaluation in eval units, both points of view: (2, positions)."""
     start = T.read_net(path)
     assert start["board"] == (w, h), f"{path} is a net for {start['board']}"
-    planes = T.enabled_planes(start["groups"])
-    net = T.Net(len(planes) * w * h + T.near_inputs(start["near"]), start["h1"], start["h2"], start["scalars"], start["edges"], False, start["contact"])
+    net = T.Net(T.N_PLANES * w * h + T.near_inputs(start["near"]), start["h1"], start["edges"], start["contact"])
     with torch.no_grad():
         for key, value in start.items():
             if "." in key:
@@ -35,7 +34,7 @@ def outputs(path, a, cells, w, h, chunk=20000):
             dense = T.unpack_cells(cells[s: s + len(idx)], f["len0"], f["len1"])
             for pv in (0, 1):
                 p = torch.full((len(idx),), pv, dtype=torch.long)
-                x, sc = T.build(dense, p, f, 0, w, h, start["groups"], planes, start["scalars"], start["contact"] > 0, None, start["canon"], start["near"])
+                x, sc = T.build(dense, p, f, 0, w, h, start["contact"] > 0, start["canon"], start["near"])
                 ev = f["e1" if pv else "e0"].double().clamp(-1e6, 1e6)
                 out[pv, s: s + len(idx)] = ev + net(x, sc).double() / start["a_eval"]
     return out
@@ -64,7 +63,7 @@ def main():
     paths = sorted(glob.glob(f"{a_.data}/**/pos_{a_.board}_*.bin*", recursive=True))
     if not paths:
         sys.exit(f"no pos_{a_.board}_*.bin(.gz) files under {a_.data}")
-    a, game, _ = T.load(paths, w, h, a_.max_pos, val_every=10**12, dedup=True, root=a_.data)
+    a, game, _ = T.load(paths, w, h, val_every=10**12, max_pos=a_.max_pos, root=a_.data)
     cells = torch.as_tensor(a["cells"])
     _, gid = np.unique(game, return_inverse=True)
     leaf = (a["flags"] & 2) != 0

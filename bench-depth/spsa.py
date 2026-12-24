@@ -14,6 +14,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TUNE = os.environ.get("TUNE", f"{HERE}/tune/target/release/tune")
 PAIRS = 8          # seed pairs per step (16 games)
 AVERAGE = 500      # the reported value is a running average over about this many steps
+# The parameters that exist only with patches/eval.patch applied, which the variant therefore has to start with.
+SHAPE = ("lead_late", "lead_two", "center_late", "no_tail_early", "no_tail_late", "hungry", "sealed")
 
 
 def params():
@@ -58,8 +60,10 @@ def report(table, values):
     print(f"| parameter | default | tuned | moved (steps) |\n|---|---|---|---|")
     for name, (default, step) in table.items():
         print(f"| {name} | {default:g} | {values[name]:.4g} | {(values[name] - default) / step:+.2f} |")
-    fmt = lambda n, v: f"{v:.4f}" if n in ("fint", "fthr", "fexp") else f"{round(v)}"
+    fmt = lambda n, v: f"{v:.4f}" if n in ("intensity", "threshold", "exponent") else f"{round(v)}"
     changed = [f"set_{n}_{fmt(n, values[n])}" for n, (d, s) in table.items() if abs(values[n] - d) > 0.05 * s]
+    if any(f"set_{n}_" in c for n in SHAPE for c in changed):
+        changed.insert(0, "eval")
     print(f"\nbench-depth variant: `{'+'.join(changed) or 'none'}`")
     print(f"start of a next round: `{','.join(f'{n}={fmt(n, values[n])}' for n in table)}`")
 

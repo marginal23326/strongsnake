@@ -1,0 +1,41 @@
+# actions/upload-artifact with retries: uploads fail now and then on a transient network error (e.g. DNS: EAI_AGAIN), which would lose a
+# job's whole result. Three tries. The caller decides with `if:` whether to upload at all.
+name: upload-with-retry
+description: Upload an artifact, retrying twice
+inputs:
+  name:
+    description: Artifact name
+    required: true
+  path:
+    description: Files to upload
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/upload-artifact@v7
+      id: up1
+      if: always()
+      continue-on-error: true
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+    - if: always() && steps.up1.outcome == 'failure'
+      shell: bash
+      run: sleep 30
+    - uses: actions/upload-artifact@v7
+      id: up2
+      if: always() && steps.up1.outcome == 'failure'
+      continue-on-error: true
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        overwrite: true
+    - if: always() && steps.up2.outcome == 'failure'
+      shell: bash
+      run: sleep 120
+    - uses: actions/upload-artifact@v7
+      if: always() && steps.up2.outcome == 'failure'
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        overwrite: true

@@ -1,72 +1,42 @@
-# Trains the learned eval (bench-depth/nn/train.py) on the positions of an `nn-data` run, one job per board, on the Actions runner's CPU.
-# Download the result with: gh run download <id> -R <repo> -p "weights-*" -D w   then copy w/*/nn_* to bench-depth/nn/weights/ (or to a
-# subfolder <tag>/ to keep several side by side), commit, and use the variants `nn` / `nn_<P>` / `nn@<tag>` in bench-depth.
+# Trains the learned eval (bench-depth/nn/train.py), one job per board, and checks that the engine computes what train.py computed.
+# The result is the artifact weights-<tag>-<board>; bench-depth takes it through its weights_tag / weights_run inputs, and
+# bench-depth/nn/keep.ps1 copies it into the repo. nn-exp calls this and then benches; usually run that instead.
 name: nn-train
-run-name: train ${{ inputs.tag }} | data ${{ inputs.data_run }} | ${{ inputs.extra_args }}
+run-name: train ${{ inputs.tag }} | data ${{ inputs.data }} | ${{ inputs.extra_args }}
 
 on:
   workflow_dispatch:
     inputs:
-      data_run:
-        description: "Run id(s) of the nn-data runs whose positions to train on (several: separated by spaces)"
+      data:
+        description: "Data to train on: names (bench-depth/nn/datasets.txt or nn-data names) or run ids"
         required: true
       tag:
-        description: "A name for these nets, which only labels the artifact (weights-<tag>-<board>); empty = weights-<board>"
-        default: ""
+        description: "Name of the net (letters, digits, _)"
+        required: true
       boards:
         description: "Boards to train, as a JSON list (one net each)"
         default: '["11x11","16x9"]'
-      hidden:
-        description: "Units in the first layer (a multiple of 8; the cost per leaf grows with it)"
-        default: "64"
-      groups:
-        description: "Input groups, the sum of: 1 heads, 2 bodies, 4 food, 8 territory (15 = all)"
-        default: "15"
-      features:
-        description: "Dense numbers fed to the net: 1 = the original 12, 2 = 16 (adds head distance, safe moves of each head, unreachable cells)"
-        default: "1"
       epochs:
         description: "Passes over the data"
         default: "6"
-      lam:
-        description: "Weight of the game result against the teacher score in the training target (1 = result only; 0.1 won in benches)"
-        default: "0.1"
-      max_pos:
-        description: "Use at most this many positions per board (0 = all)"
-        default: "0"
       extra_args:
-        description: "More train.py options, as typed on a command line (see its --help)"
+        description: "More train.py options, as on a command line (see its --help)"
         default: ""
 
-  workflow_call:   # used by nn-exp; the inputs and their defaults are the same as above
+  workflow_call:   # used by nn-exp; the same inputs
     inputs:
-      data_run:
+      data:
         type: string
         required: true
       tag:
         type: string
-        default: ""
+        required: true
       boards:
         type: string
         default: '["11x11","16x9"]'
-      hidden:
-        type: string
-        default: "64"
-      groups:
-        type: string
-        default: "15"
-      features:
-        type: string
-        default: "1"
       epochs:
         type: string
         default: "6"
-      lam:
-        type: string
-        default: "0.1"
-      max_pos:
-        type: string
-        default: "0"
       extra_args:
         type: string
         default: ""
@@ -83,68 +53,31 @@ jobs:
       fail-fast: false
       matrix:
         board: ${{ fromJSON(inputs.boards) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DATA: ${{ inputs.data }}
     steps:
       - uses: actions/checkout@v7
       - name: Install
         run: pip install --break-system-packages numpy torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
       - name: Download positions
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for id in ${{ inputs.data_run }}; do
-            ok=0
-            for try in 1 2 3; do   # a transient network error must not kill a long training run
-              tmp=$(mktemp -d)
-              if gh run download "$id" -R "${{ github.repository }}" -p "data-*" -D "$tmp"; then
-                mkdir -p nn_data
-                rm -rf -- "nn_data/$id"
-                mv "$tmp" "nn_data/$id"
-                ok=1
-                break
-              fi
-              rm -rf -- "$tmp"
-              sleep 30
-            done
-            [ "$ok" = 1 ]
-          done
+        run: python3 bench-depth/nn/resolve_data.py --download nn_data "$DATA"
       - name: Train
         working-directory: bench-depth
+        shell: bash   # pipefail: a failure in front of `tee` must fail the step
         run: >
-          python3 nn/train.py --data ../nn_data --board "${{ matrix.board }}" --out weights --hidden "${{ inputs.hidden }}" --groups "${{ inputs.groups }}"
-          --features "${{ inputs.features }}" --epochs "${{ inputs.epochs }}" --lam "${{ inputs.lam }}" --max-pos "${{ inputs.max_pos }}" ${{ inputs.extra_args }} | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 nn/train.py --data ../nn_data --board "${{ matrix.board }}" --out weights --epochs "${{ inputs.epochs }}" ${{ inputs.extra_args }}
+          | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Check that the engine computes what train.py computed
         working-directory: bench-depth
         run: |
           rustup update stable --no-self-update
-          mkdir -p nn/weights
-          cp weights/nn_${{ matrix.board }}.* nn/weights/
-          CAND=nn BASE=none bash prepare.sh
+          mkdir -p nn/weights/check
+          cp weights/nn_${{ matrix.board }}.* nn/weights/check/
+          CAND=nn@check python3 prepare.py
           cd cand && cargo test --release -p snake-ai-cand nn
-      # Uploads fail now and then on a transient network error (e.g. DNS: EAI_AGAIN), which would lose this worker's results: try up to three times.
-      - uses: actions/upload-artifact@v7
-        id: up1
+      - uses: ./.github/actions/upload
         if: ${{ !cancelled() }}   # also when the check above fails, so the net can be looked at
-        continue-on-error: true
         with:
-          name: weights-${{ inputs.tag && format('{0}-', inputs.tag) || '' }}${{ matrix.board }}
+          name: weights-${{ inputs.tag }}-${{ matrix.board }}
           path: bench-depth/weights
-      - name: Wait before upload retry
-        if: ${{ !cancelled() && steps.up1.outcome == 'failure' }}
-        run: sleep 30
-      - uses: actions/upload-artifact@v7
-        id: up2
-        if: ${{ !cancelled() && steps.up1.outcome == 'failure' }}
-        continue-on-error: true
-        with:
-          name: weights-${{ inputs.tag && format('{0}-', inputs.tag) || '' }}${{ matrix.board }}
-          path: bench-depth/weights
-          overwrite: true
-      - name: Wait before last upload retry
-        if: ${{ !cancelled() && steps.up2.outcome == 'failure' }}
-        run: sleep 120
-      - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() && steps.up2.outcome == 'failure' }}
-        with:
-          name: weights-${{ inputs.tag && format('{0}-', inputs.tag) || '' }}${{ matrix.board }}
-          path: bench-depth/weights
-          overwrite: true

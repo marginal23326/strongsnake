@@ -27,20 +27,21 @@ macro_rules! curve_param {
     };
 }
 
-/// Names are those of `bench-depth/weight_variants.py`, so a result can be benched as `set_<name>_<value>`.
+/// Names are the config field names, so a result can be benched as the variants `set_<name>_<value>` (prepare.py).
+/// The `shape` terms exist only with ../../patches/eval.patch applied (the spsa workflow applies it).
 const PARAMS: &[Param] = &[
     int_param!("length", 200.0, length),
-    int_param!("eat", 2000.0, eat_reward),
-    int_param!("urg", 6.0, eat_urgency),
-    int_param!("terr", 300.0, territory_control),
-    curve_param!("fint", 700.0, intensity),
-    curve_param!("fthr", 8.0, threshold),
-    curve_param!("fexp", 0.06, exponent),
-    int_param!("leadlate", 2000.0, shape.lead_late),
-    int_param!("leadtwo", 800.0, shape.lead_two),
-    int_param!("center", 200.0, shape.center_late),
-    int_param!("notailearly", 3000.0, shape.no_tail_early),
-    int_param!("notaillate", 12000.0, shape.no_tail_late),
+    int_param!("eat_reward", 2000.0, eat_reward),
+    int_param!("eat_urgency", 6.0, eat_urgency),
+    int_param!("territory_control", 300.0, territory_control),
+    curve_param!("intensity", 700.0, intensity),
+    curve_param!("threshold", 8.0, threshold),
+    curve_param!("exponent", 0.06, exponent),
+    int_param!("lead_late", 2000.0, shape.lead_late),
+    int_param!("lead_two", 800.0, shape.lead_two),
+    int_param!("center_late", 200.0, shape.center_late),
+    int_param!("no_tail_early", 3000.0, shape.no_tail_early),
+    int_param!("no_tail_late", 12000.0, shape.no_tail_late),
     int_param!("hungry", 2000.0, shape.hungry),
     int_param!("sealed", 2500.0, shape.sealed),
 ];

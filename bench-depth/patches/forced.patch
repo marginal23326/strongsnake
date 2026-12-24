@@ -1,0 +1,30 @@
+diff --git a/crates/snake-ai/src/search.rs b/crates/snake-ai/src/search.rs
+index 3a15656..9358017 100644
+--- a/crates/snake-ai/src/search.rs
++++ b/crates/snake-ai/src/search.rs
+@@ -19,6 +19,9 @@ const CONTACT_DISTANCE: i32 = 2;
+ /// A contact leaf is played one more turn only as the first extension of a line (the long-snake endgame extension below
+ /// still runs up to `QUIESCENCE_MAX_EXTENSIONS`); at equal time that was +6 Elo, and the same in any position.
+ const CONTACT_MAX_EXTENSIONS: usize = 1;
++/// A leaf where either side has a single safe move is played one more turn while the line has spent fewer extensions than this
++/// (contact ones included); 0 = only the leaves where a side has no safe move are played out.
++const FORCED_MAX_EXTENSIONS: usize = 2;
+ const SCORE_MIN: i32 = -2_000_000_000;
+ const SCORE_MAX: i32 = 2_000_000_000;
+ const PV_MAX_TURNS: usize = 32;
+@@ -223,6 +226,15 @@ fn should_extend_leaf<const W: usize, const N: usize>(grid: &Grid<W, N>, me: &Ag
+         return true;
+     }
+ 
++    // A side with no safe move is decided next turn, which the static score cannot see; with one there is nothing to choose.
++    {
++        let mine = get_safe_neighbors(grid, me, enemy).count;
++        let theirs = get_safe_neighbors(grid, enemy, me).count;
++        if mine == 0 || theirs == 0 || (q_depth < FORCED_MAX_EXTENSIONS && (mine == 1 || theirs == 1)) {
++            return true;
++        }
++    }
++
+     if !is_dense_tail_race(me.body.len(), enemy.body.len()) {
+         return false;
+     }

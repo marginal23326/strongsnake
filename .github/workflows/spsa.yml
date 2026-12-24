@@ -45,7 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Add the eval terms if the engine lacks them
-        run: grep -q lead_late crates/snake-ai/src/config.rs || git apply bench-depth/eval.patch
+        run: grep -q lead_late crates/snake-ai/src/config.rs || git apply bench-depth/patches/eval.patch
       - name: Build
         run: |
           rustup update stable --no-self-update
@@ -67,7 +67,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Add the eval terms if the engine lacks them
-        run: grep -q lead_late crates/snake-ai/src/config.rs || git apply bench-depth/eval.patch
+        run: grep -q lead_late crates/snake-ai/src/config.rs || git apply bench-depth/patches/eval.patch
       - uses: actions/download-artifact@v8
         with:
           pattern: spsa-*

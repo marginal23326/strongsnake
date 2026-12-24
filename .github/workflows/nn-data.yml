@@ -1,24 +1,27 @@
-# Training positions for a learned evaluation (bench-depth/nn). 20 runners x 3 workers play self-play games with the engine variant
-# `engine` (none = the engine as it is) and write sampled positions with the game result (layout: bench-depth/harness/src/datagen.rs).
-# Download with: gh run download <id> -R <repo> -p "data-*" -D nn_data      then train with bench-depth/nn/train.py.
+# Training positions for the learned eval (bench-depth/CLAUDE.md). 20 runners x 3 workers play self-play games with the engine variant
+# `engine` and write sampled positions, labelled by a deeper search (layout: bench-depth/harness/src/datagen.rs). The defaults are the
+# recipe in use. Training finds the run by its `name`.
 name: nn-data
-run-name: data ${{ inputs.name || 'unnamed' }} | engine=${{ inputs.engine }} depth=${{ inputs.depth }} teacher=${{ inputs.teacher }} leaf=${{ inputs.leaf }}/${{ inputs.leaf_dev }} weak=${{ inputs.weak_depth }}/${{ inputs.weak_pct }} close=${{ inputs.close }} eat=${{ inputs.teacher_eat }} ${{ inputs.minutes }}min
+run-name: data ${{ inputs.name || 'unnamed' }} | engine=${{ inputs.engine }} ${{ inputs.boards }} depth=${{ inputs.depth }} teacher=${{ inputs.teacher }} leaf=${{ inputs.leaf }}/${{ inputs.leaf_dev }} close=${{ inputs.close }} eat=${{ inputs.teacher_eat }} ${{ inputs.minutes }}min
 
 on:
   workflow_dispatch:
     inputs:
       name:
-        description: "A short name for this data (letters, digits and _): nn-exp and train.py's data lists can use it instead of the run id; it also shows in the run list"
+        description: "A short name for this data (letters, digits and _): nn-exp's data list can use it instead of the run id"
         default: ""
-      depth:
-        description: "Search depth of both snakes (their score is also recorded)"
-        default: "4"
-      teacher:
-        description: "Also record the score of a deeper search at this depth on every sampled position (0 = off; costs time only on the sampled positions)"
-        default: "0"
+      engine:
+        description: "Engine variant that plays and labels (bench-depth/prepare.py)"
+        default: "nn@t6canon"
       boards:
         description: "Comma-separated boards; workers cycle through them"
         default: "11x11,16x9"
+      depth:
+        description: "Search depth of both snakes"
+        default: "2"
+      teacher:
+        description: "Depth of the search that labels the sampled positions"
+        default: "6"
       every:
         description: "A position is sampled every this many turns of a game"
         default: "12"
@@ -26,86 +29,53 @@ on:
         description: "Percent of moves played at random (among moves that do not die at once), for variety"
         default: "2"
       leaf:
-        description: "Tree samples per sampled position: positions 2-6 turns of random play away from it, labelled by the teacher (0 = none)"
-        default: "0"
+        description: "Tree samples per sampled position: positions a few turns away from it (0 = none)"
+        default: "1"
       leaf_dev:
-        description: "With leaf > 0: 0 = tree samples by random play; > 0 = by searched moves with one forced random move and this percent of other random moves"
-        default: "0"
-      weak_depth:
-        description: "0 = off; > 0 (below depth): in weak_pct percent of the games one snake (random) searches only to this depth, so the games are mismatches (the teacher and the records are unchanged)"
-        default: "0"
-      weak_pct:
-        description: "With weak_depth > 0: percent of the games that have a weak snake"
-        default: "50"
+        description: "Tree samples by searched moves with one forced random move and this percent of other random moves (0 = random play)"
+        default: "15"
       close:
-        description: "0 = standard starts; >= 4: the snakes start on random squares with an even head distance of 4 to this, so the fight begins at once"
+        description: "0 = standard starts; >= 4: random starts with an even head distance of 4 to this"
         default: "0"
       teacher_eat:
         description: "Eat reward in the teacher's search, percent of the engine's (100 = as it is; 0 = labels without it)"
         default: "100"
       minutes:
         description: "How long each worker keeps playing new games"
-        default: "20"
+        default: "90"
       max_turns:
         description: "Turn cap"
         default: "1500"
-      engine:
-        description: "Engine variant that plays (bench-depth/prepare.sh names, combinations with +); `none` = the engine as it is"
-        default: "none"
 
 jobs:
   gen:
     runs-on: ubuntu-26.04
-    timeout-minutes: 120
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
     env:
-      CAND: none
       BASE: ${{ inputs.engine }}
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          fetch-depth: 0 # rev_<sha> variants read older commits
       - name: Build
         working-directory: bench-depth
         run: |
           rustup update stable --no-self-update
-          bash prepare.sh
+          python3 prepare.py
           cargo build --release --manifest-path harness/Cargo.toml
       - name: Generate
         working-directory: bench-depth
         run: >
-          python3 nn/gen.py --shard ${{ matrix.shard }} --workers 3 --boards "${{ inputs.boards }}" --depth "${{ inputs.depth }}"
-          --teacher "${{ inputs.teacher }}" --every "${{ inputs.every }}" --explore "${{ inputs.explore }}" --leaf "${{ inputs.leaf }}" --leaf-dev "${{ inputs.leaf_dev }}" --weak-depth "${{ inputs.weak_depth }}" --weak-pct "${{ inputs.weak_pct }}" --close "${{ inputs.close }}" --teacher-eat "${{ inputs.teacher_eat }}" --minutes "${{ inputs.minutes }}"
-          --run "${{ github.run_number }}"
-          --max-turns "${{ inputs.max_turns }}" --out data
-      # Uploads fail now and then on a transient network error (e.g. DNS: EAI_AGAIN), which would lose this worker's results: try up to three times.
-      - uses: actions/upload-artifact@v7
-        id: up1
+          python3 nn/gen.py --shard ${{ matrix.shard }} --run "${{ github.run_number }}" --out data --boards "${{ inputs.boards }}"
+          --depth "${{ inputs.depth }}" --teacher "${{ inputs.teacher }}" --every "${{ inputs.every }}" --explore "${{ inputs.explore }}"
+          --leaf "${{ inputs.leaf }}" --leaf-dev "${{ inputs.leaf_dev }}" --close "${{ inputs.close }}" --teacher-eat "${{ inputs.teacher_eat }}"
+          --minutes "${{ inputs.minutes }}" --max-turns "${{ inputs.max_turns }}"
+      - uses: ./.github/actions/upload
         if: always()
-        continue-on-error: true
         with:
           name: data-${{ matrix.shard }}
           path: bench-depth/data
-      - name: Wait before upload retry
-        if: ${{ always() && steps.up1.outcome == 'failure' }}
-        run: sleep 30
-      - uses: actions/upload-artifact@v7
-        id: up2
-        if: ${{ always() && steps.up1.outcome == 'failure' }}
-        continue-on-error: true
-        with:
-          name: data-${{ matrix.shard }}
-          path: bench-depth/data
-          overwrite: true
-      - name: Wait before last upload retry
-        if: ${{ always() && steps.up2.outcome == 'failure' }}
-        run: sleep 120
-      - uses: actions/upload-artifact@v7
-        if: ${{ always() && steps.up2.outcome == 'failure' }}
-        with:
-          name: data-${{ matrix.shard }}
-          path: bench-depth/data
-          overwrite: true

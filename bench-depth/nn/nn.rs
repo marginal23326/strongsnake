@@ -1,59 +1,48 @@
-//! A learned correction to the static eval (bench-depth/nn/train.py trains it; bench-depth/nn_variants.py puts this file into the engine as `src/nn.rs`).
+//! A learned correction to the static eval (train.py trains it; ../prepare.py puts this file into an engine copy as `src/nn.rs`).
 //!
-//! The net sees the position through sparse one-hot cell features and a few dense numbers, and says by how much the hand-written eval is
-//! off in terms of win probability (a logit); `delta` turns that into eval units. One net per board size, baked into the binary
-//! (`WEIGHTS`); a board without a net gets 0, so the engine plays exactly as it did.
+//! The net sees the position through sparse one-hot cell features and 12 dense numbers, and says by how much the hand-written eval is off in
+//! terms of win probability (a logit); `delta` turns that into eval units. One net per board size, baked into the binary (`WEIGHTS`); a
+//! board without a net gets 0, so the engine plays exactly as it did.
 //!
-//! The feature definition is repeated in train.py (`build`) and has to stay in step with it: the test at the bottom feeds positions that
-//! train.py wrote, with the outputs it computed, through the code below and compares.
+//! The features are defined a second time in train.py (`build`, and fastcells.c): the three must stay in step. The test at the bottom feeds
+//! positions that train.py wrote, with the outputs it computed, through the code below and compares.
 //!
-//! The first layer is the cost (rows of the weight matrix are summed per position, which is memory bound), so its weights are
-//! rounded to 16 bits when the file is loaded and summed in 16 bits: the scale is chosen so that even the 2 * cells largest weights of a
-//! unit (the most features that can be active) cannot overflow. The files stay in f32. The territory planes, which hold most of the active
-//! cells, are summed 4 cells per row through tiles built at load time (`with_tiles`); the sums are wrapping integer sums, so they do not
-//! depend on the order or the grouping, and the result is the same as adding the cells one by one. The float parts keep their order of operations
-//! (one unit at a time, the dense numbers, then the sparse part, then the units in order), so a change here must not change any output bit.
-//! The weight tables sit on cache lines (`Aligned`), and the cells that hold a snake are only collected when a net uses them (the sealed split, the 16 dense numbers).
-//! `cargo test --release -p snake-ai nn::tests::bench_forward -- --ignored --nocapture` (in bench-depth/base after prepare.sh) times the net alone and prints a hash of its output bits.
+//! The first layer is the cost (rows of the weight matrix are summed per position, which is memory bound), so its weights are rounded to 16
+//! bits when the file is loaded and summed in 16 bits, at a scale where even the largest possible number of active weights of a unit cannot
+//! overflow. The files stay in f32. The territory planes, which hold most of the active cells, are summed 4 cells per row through tiles built
+//! at load time (`with_tiles`); the sums are wrapping integer sums, so the order and grouping do not change them. The float parts keep their
+//! order of operations, so a change here should not change any output bit:
+//! `cargo test --release -p snake-ai-cand nn::tests::bench_forward -- --ignored --nocapture` (in bench-depth/cand after
+//! `CAND=nn@<tag> python3 prepare.py`) times the net alone and prints a hash of its output bits.
 //!
-//! File layout (little endian): magic `SNN1`, u16 w, h, hidden1, hidden2, groups, scalars (12 or 16), f32 eval_per_logit; then f32 arrays
-//! b1[h1], scalar_w[scalars][h1], w1[feature][h1], b2[h2], w2[h1][h2], w3[h2], b3.
+//! File layout (little endian): magic `SNN1`, u16 w, h, hidden1, hidden2, groups (15), scalars (12), f32 eval_per_logit; then f32 arrays
+//! b1[h1], scalar_w[12][h1], w1[feature][h1], b2[nb][h2], w2[nb][h1][h2], w3[nb][h2], b3[nb]. `SNN1` has one bucket (nb = 1).
+//! `SNN2` has, between the header and the arrays, u16 nb, u16 flags and the u16 phase edges (nb / m - 1 of them, m = 2 with a contact
+//! distance, else 1). Flags: bits 1-6 the contact distance (0 = none), bit 7 `--canon-diag`, bits 8-10 the radius R of `--near`, bit 11
+//! `--canon`. The other bits belonged to removed options and must be 0.
 //!
-//! `SNN2` is the same header followed by u16 buckets (nb), u16 flags (bit 0: linear path; bit 15: sealed split; bit 14: territory bands, with
-//! bit 13 set for the `dist` rule and clear for `margin`; bit 12: lead split; bits 8-10: the window radius R of `--near`; bit 7: `--canon-diag`; bits 1-6: contact distance, 0 = none) and the u16 edges (nb / m - 1 of
-//! them, m = 2 for a contact distance, 4 with the lead split, and 2 more for the sealed split), then with bands an i16 limit T (see `Bands`), and then
-//! b1[h1], scalar_w[scalars][h1], w1[feature][h1 + lw], (linear only: lin_s[scalars][nb]), b2[nb][h2], w2[nb][h1][h2], w3[nb][h2], b3[nb]
-//! with lw = nb when linear (the extra columns of w1 are the linear path: one per bucket, rounded with the same scale) and 0 otherwise.
-//! Flag bit 11 (`--canon` in train.py): the net saw every position mirrored so that `me`'s head is in the low-left quarter of the board (the
-//! middle row or column is not mirrored). The first layer's table is then built four times, once per mirroring, and the head picks the copy:
-//! no extra work per position, only memory.
-//! With `--near R` the (2R+1) x (2R+1) cells around each head are inputs too, numbered by their place relative to that head; their rows of w1 come
-//! after the board's. The cells off the board are summed into one row per head square when the net is loaded.
-//! The bucket of a position is the number of edges that the total length of the two snakes is at or above; with a contact distance it is twice
-//! that, plus one when the heads are at most that many steps apart (with the lead split: four times that, plus 0 when the heads are not that close,
-//! else 1, 2 or 3 as the snake is shorter than, as long as, or longer than the other); with the sealed split, twice that again, plus one when the two snakes are in
-//! separate rooms (see `sealed`). Only that bucket's upper layers (and linear column) are used. `SNN1` is nb = 1 without the linear path.
+//! Buckets: each has its own two upper layers. A position's bucket is the number of edges its total snake length is at or above; with a
+//! contact distance, twice that, plus one when the heads are at most that many steps apart.
+//! `--canon`: the net saw every position mirrored so that `me`'s head is in the low-left quarter (the middle row or column is not mirrored).
+//! The first layer's table is built once per mirroring and the head picks the copy: no extra work per position, only memory.
+//! `--canon-diag` (square boards): also across the diagonal, so that the head is not above it: eight copies.
+//! `--near R`: the (2R+1) x (2R+1) cells around each head are inputs too, numbered by their place relative to that head; their rows of w1
+//! come after the board's. The cells off the board are summed into one row per head square when the net is loaded.
 use std::{cell::Cell, mem::MaybeUninit, sync::OnceLock};
 
 use crate::{bitboard::BitBoard, grid::Grid, model::AgentState, voronoi::VoronoiResult};
 
-/// Percent of the net's correction added to the score.
-const NN_PERCENT: i32 = 100;
-/// The net is used only where the total length of the two snakes is in [lo, hi) (nn_variants.py sets this for the nn_gate_<lo>_<hi> variants).
-const NN_GATE: (i32, i32) = (0, i32::MAX);
 /// The correction never moves the score by more than this (100 territory cells at the default unit).
 const NN_CAP: f32 = 326_500.0;
 
-/// Dense numbers fed to the net: 12 (feature set 1) or 16 (feature set 2: + distance between the heads, safe moves of each head, cells
-/// that hold no snake and belong to neither territory); the file says which.
+/// Dense numbers fed to the net.
 const N_SCALARS: usize = 12;
-const N_SCALARS_2: usize = 16;
-const N_PLANES: usize = 19;
+/// Planes of w*h one-hot cells: 0 my head, 1 the enemy's, 2-7 my body by turns until the segment frees its cell, 8-13 the enemy's, 14 food,
+/// 15 my territory, 16 the enemy's.
+const N_PLANES: usize = 17;
 const UNIT_SCALE: f32 = 65_300.0;
 /// Turns until a body segment frees its cell: 1 | 2 | 3-4 | 5-7 | 8-12 | 13+ (bucket = number of edges <= ttl).
 const BODY_EDGES: [i32; 5] = [2, 3, 5, 8, 13];
-/// Planes belonging to each group bit: 1 heads, 2 bodies, 4 food, 8 territory.
-const GROUP_PLANES: [(u16, &[usize]); 4] = [(1, &[0, 1]), (2, &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]), (4, &[14]), (8, &[15, 16])];
 /// `BODY_EDGES.iter().filter(|&&e| e <= ttl).count()` for ttl 0..=13 (more than 13 is the same as 13).
 const TTL_BUCKET: [u8; 14] = {
     let mut t = [0u8; 14];
@@ -73,14 +62,14 @@ const TTL_BUCKET: [u8; 14] = {
 const MAX_H1: usize = 512;
 const MAX_H2: usize = 64;
 const MAX_NB: usize = 16;
-/// Room for the active features of one position (at most 3 per cell: a body or head, food, a territory cell; boards up to 400 cells).
+/// Room for the active features of one position (boards up to 400 cells).
 const MAX_FEATS: usize = 1600;
 /// The most body cells a --near net lists (both snakes on a 400 cell board).
 const MAX_SEEN: usize = 512;
 /// What a cell of a --near window holds: 0-5 my body by bucket, 6-11 the enemy's, 12 food, 13 the other head, 14 off the board (train.py `build_near`).
 const NEAR_CLASSES: usize = 15;
 
-/// (width, height, file) of every net the engine knows. Filled in by nn_variants.py.
+/// (width, height, file) of every net the engine knows. Filled in by ../prepare.py.
 const WEIGHTS: &[(i32, i32, &[u8])] = &[
     /*WEIGHTS*/
 ];
@@ -116,28 +105,15 @@ struct Net {
     h: i32,
     h1: usize,
     h2: usize,
-    n_scalars: usize,
-    /// Phase buckets (see the file layout), the total length at which each starts, and how many extra columns the first layer has for the linear path.
-    nb: usize,
+    /// The total length at which each phase bucket after the first starts.
     edges: Vec<i32>,
     /// Heads at most this far apart (Manhattan) pick the odd bucket of their phase; 0 = no such split.
     contact: i32,
-    /// Every bucket is split again by whether the two snakes are in separate rooms.
-    sealed: bool,
-    /// With a contact distance: four buckets per phase, the close-heads ones by who is longer.
-    lead: bool,
-    lw: usize,
-    /// Territory bands, if the net has them.
-    bands: Option<Bands>,
-    /// The linear path's weights for the dense numbers, [scalar][bucket] (empty without the linear path).
-    lin_s: Vec<f32>,
-    /// Row of the weight matrix for each plane (None: the plane is switched off).
-    rank: [Option<usize>; N_PLANES],
     eval_per_logit: f32,
     b1: Vec<f32>,
     scalar_w: Vec<f32>,
-    /// `--canon` nets: `w1` holds four copies of this many rows, one per mirroring (bit 0 left-right, bit 1 up-down), with `--canon-diag` eight
-    /// (bit 2: then across the diagonal); 0 for a net without.
+    /// `--canon` nets: `w1` holds one copy of this many rows per mirroring (bit 0 left-right, bit 1 up-down, bit 2 then across the diagonal);
+    /// 0 for a net without.
     mirror_rows: usize,
     diag: bool,
     /// `--near`: the window radius (0 = off), the row where the windows' rows start, and the row of the summed off-board rows ([side][head cell]).
@@ -145,9 +121,9 @@ struct Net {
     near_base: usize,
     wall_base: usize,
     /// For a mirroring, a head square and a cell, at [(mirror * n + head) * n + cell]: the cell's place in the window around that head
-    /// ((dy + R) * (2R+1) + dx + R, after mirroring both), or `OUTSIDE`. One mirroring for a net without `--canon`, four with.
+    /// ((dy + R) * (2R+1) + dx + R, after mirroring both), or `OUTSIDE`.
     window: Vec<u16>,
-    /// The first layer's weights, [feature][h1 + lw], rounded to i16: weight = value / w1_scale.
+    /// The first layer's weights, [feature][h1], rounded to i16: weight = value / w1_scale.
     w1: Aligned<i16>,
     w1_scale: f32,
     /// Row of `w1` where the territory tiles start, and how many tiles (groups of 4 cells) a territory plane has (see `with_tiles`).
@@ -159,130 +135,58 @@ struct Net {
     b3: Vec<f32>,
 }
 
-/// Territory cells that a rule picks get planes of their own (17, 18), apart from the plain territory planes (15, 16). The rule, by Manhattan distance
-/// with `d_o` the distance to the cell's owner's head and `d_e` to the other head: `margin` picks the cell when d_e - d_o <= T (near the border
-/// between the territories), `dist` when d_o >= T (far from its owner). The tiles still add the plain row for every territory cell, so a picked cell
-/// adds one more row, the difference of the two (a row of `w1` from `delta_base`, [side][cell]); the sum is the same as using the picked plane.
-struct Bands {
-    delta_base: usize,
-    /// u64 words per cell set.
-    words: usize,
-    /// For a pair of heads (owner, other), at [(owner * n + other) * words..]: the picked cells.
-    table: Vec<u64>,
-}
-
-fn with_bands(mut w1: Vec<i16>, stride: usize, rank: &[Option<usize>; N_PLANES], w: usize, h: usize, dist_rule: bool, limit: i32) -> (Vec<i16>, Bands) {
-    let n = w * h;
-    let delta_base = w1.len() / stride;
-    w1.resize(w1.len() + 2 * n * stride, 0);
-    for slot in 0..2 {
-        let (Some(plain), Some(special)) = (rank[15 + slot], rank[17 + slot]) else { continue };
-        for cell in 0..n {
-            for j in 0..stride {
-                w1[(delta_base + slot * n + cell) * stride + j] = w1[(special * n + cell) * stride + j].wrapping_sub(w1[(plain * n + cell) * stride + j]);
-            }
-        }
-    }
-    let words = n.div_ceil(64);
-    let dist = |a: usize, b: usize| ((a % w).abs_diff(b % w) + (a / w).abs_diff(b / w)) as i32;
-    let mut table = vec![0u64; n * n * words];
-    for owner in 0..n {
-        for other in 0..n {
-            for cell in 0..n {
-                let (d_o, d_e) = (dist(owner, cell), dist(other, cell));
-                if if dist_rule { d_o >= limit } else { d_e - d_o <= limit } {
-                    table[(owner * n + other) * words + cell / 64] |= 1 << (cell % 64);
-                }
-            }
-        }
-    }
-    (w1, Bands { delta_base, words, table })
-}
-
 fn parse(bytes: &[u8]) -> Net {
     let new = &bytes[0..4] == b"SNN2";
     assert!(new || &bytes[0..4] == b"SNN1", "bad net file");
     let u16_at = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]) as usize;
-    let (w, h, h1, h2, groups, scalars) = (u16_at(4), u16_at(6), u16_at(8), u16_at(10), u16_at(12) as u16, u16_at(14));
-    assert!((scalars == N_SCALARS || scalars == N_SCALARS_2) && h1 % 8 == 0 && h1 <= MAX_H1 && h2 % 8 == 0 && h2 <= MAX_H2, "net file does not fit this engine");
-    let eval_per_logit = f32::from_le_bytes(bytes[16..20].try_into().unwrap());
+    let (w, h, h1, h2, groups, scalars) = (u16_at(4), u16_at(6), u16_at(8), u16_at(10), u16_at(12), u16_at(14));
     let flags = if new { u16_at(22) } else { 0 };
-    let has_bands = flags & 0x4000 != 0 && groups & 8 != 0;
-    let mut rank = [None; N_PLANES];
-    let mut next = 0;
-    for (bit, planes) in GROUP_PLANES {
-        if groups & bit != 0 {
-            for &p in planes {
-                rank[p] = Some(next);
-                next += 1;
-            }
-        }
-    }
-    if has_bands {
-        rank[17] = Some(next);
-        rank[18] = Some(next + 1);
-        next += 2;
-    }
-    let (mut nb, mut linear, mut contact, mut sealed, mut lead, mut edges, mut at, mut band_limit) = (1, false, 0, false, false, vec![], 20, 0);
+    assert!(groups == 15 && scalars == N_SCALARS && flags & !0x0FFE == 0, "net file uses an option that was removed");
+    assert!(h1 % 8 == 0 && h1 <= MAX_H1 && h2 % 8 == 0 && h2 <= MAX_H2, "net file does not fit this engine");
+    let eval_per_logit = f32::from_le_bytes(bytes[16..20].try_into().unwrap());
+    let (mut nb, mut contact, mut edges, mut at) = (1, 0, vec![], 20);
     if new {
         nb = u16_at(20);
-        linear = flags & 1 != 0;
-        sealed = flags & 0x8000 != 0;
-        lead = flags & 0x1000 != 0;
         contact = ((flags & 0x007F) >> 1) as i32;
-        let n_edges = nb / ((if contact > 0 { if lead { 4 } else { 2 } } else { 1 }) * (if sealed { 2 } else { 1 })) - 1;
+        let n_edges = nb / (if contact > 0 { 2 } else { 1 }) - 1;
         edges = (0..n_edges).map(|i| u16_at(24 + 2 * i) as i32).collect();
         at = 24 + 2 * n_edges;
-        if flags & 0x4000 != 0 {
-            band_limit = i16::from_le_bytes([bytes[at], bytes[at + 1]]) as i32;
-            at += 2;
-        }
     }
     let near = (flags >> 8) & 7;
+    let canon = flags & 0x0800 != 0;
+    let diag = canon && flags & 0x0080 != 0;
+    assert!(near <= 5 && nb >= 1 && nb <= MAX_NB && (!diag || w == h), "net file does not fit this engine");
     let side_len = 2 * near + 1;
-    let board_inputs = next * w * h;
+    let board_inputs = N_PLANES * w * h;
     let inputs = board_inputs + if near > 0 { 2 * NEAR_CLASSES * side_len * side_len } else { 0 };
-    assert!(near <= 5, "net file does not fit this engine");
-    assert!(nb >= 1 && nb <= MAX_NB, "net file does not fit this engine");
-    let lw = if linear { nb } else { 0 };
     let mut take = |count: usize| {
         let v: Vec<f32> = bytes[at..at + 4 * count].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         at += 4 * count;
         v
     };
     let b1 = take(h1);
-    let scalar_w = take(scalars * h1);
-    let w1_f32 = take(inputs * (h1 + lw));
-    let (w1, w1_scale) = quantize(&w1_f32, h1 + lw, 2 * (w * h) + if near > 0 { 2 * side_len * side_len } else { 0 });
-    // Everything that is built from the rows (tiles, band differences) is built once per mirroring.
-    let canon = flags & 0x0800 != 0;
-    let diag = canon && flags & 0x0080 != 0;
-    assert!(!diag || w == h, "net file does not fit this engine");
+    let scalar_w = take(N_SCALARS * h1);
+    let w1_f32 = take(inputs * h1);
+    let (w1, w1_scale) = quantize(&w1_f32, h1, 2 * (w * h) + if near > 0 { 2 * side_len * side_len } else { 0 });
+    // Everything that is built from the rows (tiles, wall sums) is built once per mirroring.
     let copies = if diag { 8 } else if canon { 4 } else { 1 };
-    let (mut tables, mut tile_base, mut tile_groups, mut bands, mut wall_base) = (Vec::new(), 0, 0, None, 0);
+    let (mut tables, mut tile_base, mut tile_groups, mut wall_base) = (Vec::new(), 0, 0, 0);
     for mirror in 0..copies {
-        let plain = if mirror == 0 { w1.clone() } else { mirrored(&w1, h1 + lw, w, h, board_inputs, mirror) };
-        let (mut rows, base, groups) = with_tiles(plain, h1 + lw, &rank, w * h);
-        if has_bands {
-            let (more, b) = with_bands(rows, h1 + lw, &rank, w, h, flags & 0x2000 != 0, band_limit);
-            rows = more;
-            bands = Some(b);
-        }
-        (tile_base, tile_groups) = (base, groups);
+        let plain = if mirror == 0 { w1.clone() } else { mirrored(&w1, h1, w, h, board_inputs, mirror) };
+        let mut rows;
+        (rows, tile_base, tile_groups) = with_tiles(plain, h1, w * h);
         if near > 0 {
-            (rows, wall_base) = with_walls(rows, h1 + lw, w, h, board_inputs, near);
+            (rows, wall_base) = with_walls(rows, h1, w, h, board_inputs, near);
         }
         tables.extend(rows);
     }
-    let mirror_rows = if canon { tables.len() / (copies * (h1 + lw)) } else { 0 };
-    let w1 = tables;
-    let lin_s = take(if linear { scalars * nb } else { 0 });
+    let mirror_rows = if canon { tables.len() / (copies * h1) } else { 0 };
     let b2 = take(nb * h2);
     let w2 = take(nb * h2 * h1);
     let w3 = take(nb * h2);
     let b3 = take(nb);
     assert_eq!(at, bytes.len(), "net file has the wrong size");
-    Net { w: w as i32, h: h as i32, h1, h2, n_scalars: scalars, nb, edges, contact, sealed, lead, lw, bands, lin_s, rank, eval_per_logit, b1, scalar_w, mirror_rows, w1: Aligned::new(w1), w1_scale, tile_base, tile_groups, w2: Aligned::new(w2), b2, w3, b3, near, near_base: board_inputs, wall_base, window: window_table(w, h, near, copies), diag }
+    Net { w: w as i32, h: h as i32, h1, h2, edges, contact, eval_per_logit, b1, scalar_w, mirror_rows, diag, near, near_base: board_inputs, wall_base, window: window_table(w, h, near, copies), w1: Aligned::new(tables), w1_scale, tile_base, tile_groups, b2, w2: Aligned::new(w2), w3, b3 }
 }
 
 /// Where the square (x, y) is on the board mirrored by `mirror` (bit 0 left-right, bit 1 up-down, bit 2 then across the diagonal, which only
@@ -366,19 +270,18 @@ fn window_table(w: usize, h: usize, near: usize, mirrors: usize) -> Vec<u16> {
 /// cells and every pattern of them being set there is a row, the sum of the rows of those cells (a wrapping 16-bit sum, so the same as adding the
 /// cells one by one). A position then needs one row per group instead of one per cell. Returns the rows, the index of the first tile
 /// (2 planes x groups x 16 patterns, pattern 0 unused) and the number of groups.
-fn with_tiles(mut w1: Vec<i16>, stride: usize, rank: &[Option<usize>; N_PLANES], n: usize) -> (Vec<i16>, usize, usize) {
+fn with_tiles(mut w1: Vec<i16>, stride: usize, n: usize) -> (Vec<i16>, usize, usize) {
     let groups = n.div_ceil(4);
     let base = w1.len() / stride;
     w1.resize(w1.len() + 2 * groups * 16 * stride, 0);
     for (slot, plane) in [15usize, 16].into_iter().enumerate() {
-        let Some(r) = rank[plane] else { continue };
         for g in 0..groups {
             for pattern in 1..16usize {
                 let row = base + (slot * groups + g) * 16 + pattern;
                 for bit in 0..4 {
                     let cell = 4 * g + bit;
                     if pattern >> bit & 1 == 1 && cell < n {
-                        let f = r * n + cell;
+                        let f = plane * n + cell;
                         for j in 0..stride {
                             w1[row * stride + j] = w1[row * stride + j].wrapping_add(w1[f * stride + j]);
                         }
@@ -415,12 +318,6 @@ pub fn hand_only<R>(f: impl FnOnce() -> R) -> R {
     let result = f();
     HAND_ONLY.with(|h| h.set(before));
     result
-}
-
-#[inline(always)]
-fn add_feature(feats: &mut [MaybeUninit<u16>; MAX_FEATS], nf: &mut usize, f: usize) {
-    feats[*nf].write(f as u16);
-    *nf += 1;
 }
 
 /// The first `len` elements of a buffer that has been written up to there.
@@ -551,34 +448,16 @@ impl Net {
         let (h1, n) = (self.h1, (self.w * self.h) as usize);
         let mut acc = [MaybeUninit::<f32>::uninit(); MAX_H1];
         let acc = start_with(&mut acc, &self.b1);
-        let stride = h1 + self.lw;
         // The active features (rows of w1) are listed first and summed afterwards.
         let mut feats = [MaybeUninit::<u16>::uninit(); MAX_FEATS];
         let mut nf = 0usize;
-        let mut push = |f: usize| {
-            feats[nf].write(f as u16);
-            nf += 1;
-        };
         let mut add = |plane: usize, cell: usize| {
-            if let Some(r) = self.rank[plane] {
-                push(r * n + cell);
-            }
+            feats[nf].write((plane * n + cell) as u16);
+            nf += 1;
         };
         let cell_of = |p: snake_domain::Point| (p.y * self.w + p.x) as usize;
         add(0, cell_of(me.body.head()));
         add(1, cell_of(enemy.body.head()));
-        // Cells a head cannot step into next turn (a segment that frees its cell this turn is not one), and every cell that holds a snake
-        // (only the sealed split and the 16 dense numbers use them).
-        let wide = self.n_scalars > N_SCALARS;
-        let track = self.sealed || wide;
-        let mut blocked = BitBoard::<W, N>::empty();
-        let mut occupied = BitBoard::<W, N>::empty();
-        if track {
-            for head in [me.body.head(), enemy.body.head()] {
-                blocked.set(cell_of(head));
-                occupied.set(cell_of(head));
-            }
-        }
         // For --near: the body and food cells listed below, each with its class.
         let mut seen = [MaybeUninit::<(u16, u16)>::uninit(); MAX_SEEN];
         let mut ns = 0usize;
@@ -594,12 +473,6 @@ impl Net {
                 }
                 prev = cell;
                 let ttl = (len - k) as i32;
-                if track {
-                    occupied.set(cell);
-                    if ttl > 1 {
-                        blocked.set(cell);
-                    }
-                }
                 let bucket = TTL_BUCKET[ttl.min(13) as usize] as usize;
                 add(base + bucket, cell);
                 if self.near > 0 {
@@ -608,39 +481,20 @@ impl Net {
                 }
             }
         }
-        if let Some(r) = self.rank[14] {
-            for (i, &word) in grid.food.words.iter().enumerate().take(n.div_ceil(64)) {
-                let mut word = word;
-                while word != 0 {
-                    add_feature(&mut feats, &mut nf, r * n + i * 64 + word.trailing_zeros() as usize);
-                    word &= word - 1;
-                }
+        for (i, &word) in grid.food.words.iter().enumerate().take(n.div_ceil(64)) {
+            let mut word = word;
+            while word != 0 {
+                add(14, i * 64 + word.trailing_zeros() as usize);
+                word &= word - 1;
             }
         }
         // Territory, a tile of 4 cells at a time; a tile with no cell set is not added (counted without a branch: it is unpredictable).
-        for (slot, plane, bits) in [(0usize, 15usize, mine), (1, 16, theirs)] {
-            if self.rank[plane].is_none() {
-                continue;
-            }
+        for (slot, bits) in [(0usize, mine), (1, theirs)] {
             let first = self.tile_base + slot * self.tile_groups * 16;
             for g in 0..self.tile_groups {
                 let pattern = ((bits.words[g >> 4] >> ((g & 15) * 4)) & 0xF) as usize;
                 feats[nf].write((first + g * 16 + pattern) as u16);
                 nf += (pattern != 0) as usize;
-            }
-        }
-        // Territory cells the band rule picks add the difference of the picked plane's row and the plain one.
-        if let Some(b) = &self.bands {
-            let (mh, eh) = (cell_of(me.body.head()), cell_of(enemy.body.head()));
-            for (slot, bits, owner, other) in [(0usize, mine, mh, eh), (1, theirs, eh, mh)] {
-                let picked = &b.table[(owner * n + other) * b.words..][..b.words];
-                for (i, &p) in picked.iter().enumerate() {
-                    let mut word = bits.words[i] & p;
-                    while word != 0 {
-                        add_feature(&mut feats, &mut nf, b.delta_base + slot * n + i * 64 + word.trailing_zeros() as usize);
-                        word &= word - 1;
-                    }
-                }
             }
         }
         let mirror = if self.mirror_rows == 0 {
@@ -655,18 +509,18 @@ impl Net {
             // SAFETY: seen[..ns] were written by the body loop.
             self.near_features(grid, me, enemy, mirror, unsafe { init(&seen, ns) }, &mut feats, &mut nf);
         }
-        let mut rows = [MaybeUninit::<i16>::uninit(); MAX_H1 + MAX_NB];
-        let table = if self.mirror_rows == 0 { &self.w1[..] } else { &self.w1[mirror * self.mirror_rows * stride..][..self.mirror_rows * stride] };
-        // SAFETY: feats[..nf] were written by `add` and `add_feature`; sum_rows writes every element of rows[..stride].
+        let mut rows = [MaybeUninit::<i16>::uninit(); MAX_H1];
+        let table = if self.mirror_rows == 0 { &self.w1[..] } else { &self.w1[mirror * self.mirror_rows * h1..][..self.mirror_rows * h1] };
+        // SAFETY: feats[..nf] were written by `add` and the territory loop; sum_rows writes every element of rows[..h1].
         let rows = unsafe {
-            sum_rows(table, init(&feats, nf), stride, &mut rows[..stride]);
-            init(&rows, stride)
+            sum_rows(table, init(&feats, nf), h1, &mut rows[..h1]);
+            init(&rows, h1)
         };
 
         let (my_len, en_len) = (me.body.len() as f32, enemy.body.len() as f32);
         let (my_t, en_t) = (v.my_count as f32, v.enemy_count as f32);
         let never = |t: i32| if t == 0 { 1.0 } else { t.min(20) as f32 / 20.0 };
-        let mut scalars = [
+        let scalars = [
             my_len / 50.0,
             en_len / 50.0,
             ((my_len - en_len) / 10.0).clamp(-3.0, 3.0),
@@ -679,30 +533,10 @@ impl Net {
             never(v.en_food_turn),
             (hand as f32 / UNIT_SCALE).clamp(-6.0, 6.0) / 6.0,
             grid.food.count_ones() as f32 / 10.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
         ];
-        if wide {
-            let (a, b) = (me.body.head(), enemy.body.head());
-            let moves = |p: snake_domain::Point| {
-                [(1, 0), (-1, 0), (0, 1), (0, -1)]
-                    .into_iter()
-                    .filter(|&(dx, dy)| {
-                        let (x, y) = (p.x + dx, p.y + dy);
-                        x >= 0 && y >= 0 && x < self.w && y < self.h && !blocked.get((y * self.w + x) as usize)
-                    })
-                    .count() as f32
-            };
-            scalars[12] = ((a.x - b.x).abs() + (a.y - b.y).abs()) as f32 / (self.w + self.h - 2) as f32;
-            scalars[13] = moves(a) / 3.0;
-            scalars[14] = moves(b) / 3.0;
-            scalars[15] = (n as u32 - (occupied | *mine | *theirs).count_ones()) as f32 / n as f32;
-        }
         // Per unit: the bias, then the dense numbers in order, then the sparse part (the same sequence of operations as always), a block of units at a time.
         let inv_scale = 1.0 / self.w1_scale;
-        let xs = &scalars[..self.n_scalars];
+        let xs = &scalars[..];
         let mut c = 0;
         while c + 32 <= h1 {
             first_block::<32>(acc, &self.scalar_w, h1, xs, rows, inv_scale, c);
@@ -716,20 +550,12 @@ impl Net {
             first_block::<8>(acc, &self.scalar_w, h1, xs, rows, inv_scale, c);
             c += 8;
         }
-        // The phase bucket picks the upper layers (and the linear column).
+        // The bucket picks the upper layers.
         let total = me.body.len() as i32 + enemy.body.len() as i32;
         let mut bk = self.edges.iter().filter(|&&e| total >= e).count();
         if self.contact > 0 {
             let (a, b) = (me.body.head(), enemy.body.head());
-            let close = (((a.x - b.x).abs() + (a.y - b.y).abs()) <= self.contact) as usize;
-            bk = if self.lead {
-                bk * 4 + close * (2 + (me.body.len() > enemy.body.len()) as usize - (me.body.len() < enemy.body.len()) as usize)
-            } else {
-                bk * 2 + close
-            };
-        }
-        if self.sealed {
-            bk = bk * 2 + self.sealed_now(grid, me, enemy, &blocked) as usize;
+            bk = bk * 2 + (((a.x - b.x).abs() + (a.y - b.y).abs()) <= self.contact) as usize;
         }
         let h2 = self.h2;
         let mut hidden = [MaybeUninit::<f32>::uninit(); MAX_H2];
@@ -763,12 +589,6 @@ impl Net {
         let mut out = self.b3[bk];
         for (o, w) in hidden.iter().zip(&self.w3[bk * h2..(bk + 1) * h2]) {
             out += w * o.clamp(0.0, 1.0);
-        }
-        if self.lw > 0 {
-            out += rows[h1 + bk] as f32 * inv_scale;
-            for (s, &x) in scalars.iter().take(self.n_scalars).enumerate() {
-                out += self.lin_s[s * self.nb + bk] * x;
-            }
         }
         out
     }
@@ -812,28 +632,8 @@ impl Net {
         for (side, &head) in heads.iter().enumerate() {
             let (x, y) = (head % self.w as usize, head / self.w as usize);
             let (x, y) = oriented(x, y, self.w as usize, self.h as usize, mirror);
-            add_feature(feats, nf, self.wall_base + side * n + y * self.w as usize + x);
-        }
-    }
-
-    /// The two snakes are in separate rooms: no cell a head can step into next turn (not in `blocked`) is reachable from the other head through
-    /// such cells. The search stops as soon as the rooms are found to meet, which is the usual case.
-    #[inline(always)]
-    fn sealed_now<const W: usize, const N: usize>(&self, grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState, blocked: &BitBoard<W, N>) -> bool {
-        let ctx = &grid.ctx;
-        let free = ctx.valid_cells & !*blocked;
-        let at = |p: snake_domain::Point| BitBoard::<W, N>::with_bit((p.y * self.w + p.x) as usize);
-        let mut reach = ctx.expand_neighbors(at(me.body.head())) & free;
-        let goal = ctx.expand_neighbors(at(enemy.body.head())) & free;
-        loop {
-            if (reach & goal).any() {
-                return false;
-            }
-            let next = (reach | ctx.expand_neighbors(reach)) & free;
-            if next == reach {
-                return true;
-            }
-            reach = next;
+            feats[*nf].write((self.wall_base + side * n + y * self.w as usize + x) as u16);
+            *nf += 1;
         }
     }
 }
@@ -846,18 +646,12 @@ pub fn delta<const W: usize, const N: usize>(
     if HAND_ONLY.with(|h| h.get()) {
         return 0;
     }
-    if NN_GATE != (0, i32::MAX) {
-        let total = me.body.len() as i32 + enemy.body.len() as i32;
-        if total < NN_GATE.0 || total >= NN_GATE.1 {
-            return 0;
-        }
-    }
     let nets = NETS.get_or_init(|| WEIGHTS.iter().map(|&(_, _, bytes)| parse(bytes)).collect());
     let Some(net) = nets.iter().find(|n| n.w == grid.width && n.h == grid.height) else {
         return 0;
     };
     let logit = net.forward(grid, me, enemy, v, mine, theirs, hand);
-    (logit * net.eval_per_logit * NN_PERCENT as f32 / 100.0).clamp(-NN_CAP, NN_CAP) as i32
+    (logit * net.eval_per_logit).clamp(-NN_CAP, NN_CAP) as i32
 }
 
 #[cfg(test)]
@@ -866,34 +660,40 @@ mod tests {
     use crate::{config::AiConfig, heuristics::{eval_voronoi, evaluate}, model::FastBody};
     use snake_domain::Point;
 
-    /// Test positions written by train.py: (p, expected output, record) with the record layout of harness/src/datagen.rs.
+    /// Test positions written by train.py: per position u8 p (which snake is "me"), f32 the expected output, then the record
+    /// (harness/src/datagen.rs).
     const TESTS: &[(i32, i32, &[u8])] = &[
         /*TESTS*/
     ];
 
-    #[test]
-    fn rust_matches_python() {
-        let nets: Vec<Net> = WEIGHTS.iter().map(|&(_, _, b)| parse(b)).collect();
-        let cfg = AiConfig::default();
-        let mut checked = 0;
-        for &(w, h, bytes) in TESTS {
-            let net = nets.iter().find(|n| n.w == w && n.h == h).expect("no net for the test board");
-            let n = (w * h) as usize;
-            let rec = 44 + 2 * n;
-            assert_eq!(bytes.len() % (rec + 5), 0);
-            for chunk in bytes.chunks_exact(rec + 5) {
+    struct Case {
+        p: usize,
+        expected: f32,
+        food: Vec<Point>,
+        me: AgentState,
+        enemy: AgentState,
+        /// The hand eval of this view, and each cell's territory owner (0 nobody, 1 snake 0, 2 snake 1) as the data holds them.
+        hand: i32,
+        owners: Vec<u16>,
+    }
+
+    fn cases(w: i32, h: i32, bytes: &[u8]) -> Vec<Case> {
+        let n = (w * h) as usize;
+        let size = 5 + 44 + 2 * n;
+        assert_eq!(bytes.len() % size, 0);
+        bytes
+            .chunks_exact(size)
+            .map(|chunk| {
                 let (p, expected) = (chunk[0] as usize, f32::from_le_bytes(chunk[1..5].try_into().unwrap()));
                 let r = &chunk[5..];
-                let i32_at = |o: usize| i32::from_le_bytes(r[o..o + 4].try_into().unwrap());
-                let u16_at = |o: usize| u16::from_le_bytes([r[o], r[o + 1]]);
-                let cells: Vec<u16> = (0..n).map(|i| u16_at(44 + 2 * i)).collect();
-                let mut bodies: [Vec<(usize, Point)>; 2] = [vec![], vec![]];
+                let cells: Vec<u16> = (0..n).map(|i| u16::from_le_bytes([r[44 + 2 * i], r[45 + 2 * i]])).collect();
+                let mut bodies: [Vec<(u16, Point)>; 2] = [vec![], vec![]];
                 let mut food = vec![];
                 for (i, &c) in cells.iter().enumerate() {
                     let pt = Point { x: (i as i32) % w, y: (i as i32) / w };
                     match (c & 0xFFF) >> 8 {
-                        1 => bodies[0].push(((c & 0xFF) as usize, pt)),
-                        2 => bodies[1].push(((c & 0xFF) as usize, pt)),
+                        1 => bodies[0].push((c & 0xFF, pt)),
+                        2 => bodies[1].push((c & 0xFF, pt)),
                         _ if c & 0xFFF == 1 => food.push(pt),
                         _ => {}
                     }
@@ -902,18 +702,29 @@ mod tests {
                     b.sort_by_key(|&(k, _)| k);
                 }
                 let state = |s: usize| AgentState { body: FastBody::from_points(bodies[s].iter().map(|&(_, p)| p)), health: r[8 + s] as i32 };
-                let (me, enemy) = (state(p), state(1 - p));
+                let hand = i32::from_le_bytes(r[24 + 4 * p..28 + 4 * p].try_into().unwrap());
+                Case { p, expected, me: state(p), enemy: state(1 - p), food, hand, owners: cells.iter().map(|&c| (c >> 12) & 3).collect() }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rust_matches_python() {
+        let nets: Vec<Net> = WEIGHTS.iter().map(|&(_, _, b)| parse(b)).collect();
+        let cfg = AiConfig::default();
+        let mut checked = 0;
+        for &(w, h, bytes) in TESTS {
+            let net = nets.iter().find(|n| n.w == w && n.h == h).expect("no net for the test board");
+            for Case { p, expected, food, me, enemy, hand, owners } in cases(w, h, bytes) {
                 let mut grid = Grid::<7, 448>::from_state(w, h, &food, &me.body, &enemy.body);
                 let (v, mine, theirs) = eval_voronoi(&mut grid, &me, &enemy);
                 // The territory the data holds is the one the engine computes now.
-                for (i, &c) in cells.iter().enumerate() {
-                    let owner = (c >> 12) & 3;
+                for (i, &owner) in owners.iter().enumerate() {
                     let want = if owner == 0 { 0 } else if (owner as usize - 1) == p { 1 } else { 2 };
                     let got = if mine.get(i) { 1 } else if theirs.get(i) { 2 } else { 0 };
                     assert_eq!(got, want, "territory differs from the data at cell {i}");
                 }
                 // `evaluate` is the hand eval plus the correction; the data holds the hand eval alone.
-                let hand = i32_at(24 + 4 * p);
                 let full = evaluate(&mut grid, &me, &enemy, &cfg);
                 assert_eq!(full, hand + delta(&grid, &me, &enemy, &v, &mine, &theirs, hand), "static eval differs from the data");
                 assert_eq!(hand_only(|| evaluate(&mut grid, &me, &enemy, &cfg)), hand, "hand_only is not the hand eval");
@@ -926,41 +737,21 @@ mod tests {
         assert!(checked > 0 || TESTS.is_empty(), "no test positions checked");
     }
 
-    /// Speed of the net alone: `cargo test --release -p snake-ai nn::tests::bench_forward -- --ignored --nocapture` (inside base/ after prepare.sh).
+    /// Speed of the net alone (see the top of the file).
     #[test]
     #[ignore]
     fn bench_forward() {
         let nets: Vec<Net> = WEIGHTS.iter().map(|&(_, _, b)| parse(b)).collect();
         for &(w, h, bytes) in TESTS {
             let net = nets.iter().find(|n| n.w == w && n.h == h).unwrap();
-            let n = (w * h) as usize;
-            let rec = 44 + 2 * n;
-            let mut items = vec![];
-            for chunk in bytes.chunks_exact(rec + 5) {
-                let p = chunk[0] as usize;
-                let r = &chunk[5..];
-                let i32_at = |o: usize| i32::from_le_bytes(r[o..o + 4].try_into().unwrap());
-                let u16_at = |o: usize| u16::from_le_bytes([r[o], r[o + 1]]);
-                let cells: Vec<u16> = (0..n).map(|i| u16_at(44 + 2 * i)).collect();
-                let mut bodies: [Vec<(usize, Point)>; 2] = [vec![], vec![]];
-                let mut food = vec![];
-                for (i, &c) in cells.iter().enumerate() {
-                    let pt = Point { x: (i as i32) % w, y: (i as i32) / w };
-                    match (c & 0xFFF) >> 8 {
-                        1 => bodies[0].push(((c & 0xFF) as usize, pt)),
-                        2 => bodies[1].push(((c & 0xFF) as usize, pt)),
-                        _ if c & 0xFFF == 1 => food.push(pt),
-                        _ => {}
-                    }
-                }
-                for b in &mut bodies { b.sort_by_key(|&(k, _)| k); }
-                let state = |s: usize| AgentState { body: FastBody::from_points(bodies[s].iter().map(|&(_, p)| p)), health: r[8 + s] as i32 };
-                let (me, enemy) = (state(p), state(1 - p));
-                let mut grid = Grid::<7, 448>::from_state(w, h, &food, &me.body, &enemy.body);
-                let (v, mine, theirs) = eval_voronoi(&mut grid, &me, &enemy);
-                let hand = i32_at(24 + 4 * p);
-                items.push((grid, me, enemy, v, mine, theirs, hand));
-            }
+            let items: Vec<_> = cases(w, h, bytes)
+                .into_iter()
+                .map(|c| {
+                    let mut grid = Grid::<7, 448>::from_state(w, h, &c.food, &c.me.body, &c.enemy.body);
+                    let (v, mine, theirs) = eval_voronoi(&mut grid, &c.me, &c.enemy);
+                    (grid, c.me, c.enemy, v, mine, theirs, c.hand)
+                })
+                .collect();
             let reps = 4000;
             let mut best = f64::MAX;
             let mut sink = 0f32;

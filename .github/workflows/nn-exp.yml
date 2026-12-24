@@ -1,11 +1,6 @@
-# One experiment, end to end: train a net on named data, then bench it, and print one short result. This only chains the other workflows, so
-# nothing about the training or the benching differs from running nn-train and bench-depth by hand:
-#   1. resolve   the data names (bench-depth/nn/datasets.txt, or the title of an nn-data run, or a plain run id) into run ids
-#   2. train     = the nn-train workflow, with the same defaults (extra train.py options in `train_args`)
-#   3. bench     = the bench-depth workflow, with the nets of step 2 used as the variant nn@<name> (nothing has to be committed)
-#   4. digest    the headline numbers of the bench, with what was trained on what
-# Run:  gh workflow run nn-exp.yml -R <repo> -f name=t5x -f data="mix lf15 it" -f train_args="--label-temp 0.4" -f base=nn@t5itall
-# Fetch a net that won (into bench-depth/nn/weights/<name>/, then commit it): see bench-depth/nn/README.md.
+# One experiment, end to end: train a net on named data, then bench it. It only chains nn-train and bench-depth, so nothing differs from
+# running those by hand. The bench job's summary is the result (its first line says what was trained on which run ids).
+#   gh workflow run nn-exp.yml -R <repo> -f name=t9x -f data="mix lf15 it" -f train_args="--near 3"
 name: nn-exp
 run-name: exp ${{ inputs.name }} | data ${{ inputs.data }} | ${{ inputs.train_args }} | vs ${{ inputs.base }}
 
@@ -13,19 +8,19 @@ on:
   workflow_dispatch:
     inputs:
       name:
-        description: "Name of the net (letters, digits, _ only): the nets are saved as weights-<name>-<board> and benched as nn@<name>"
+        description: "Name of the net (letters, digits, _): benched as nn@<name>"
         required: true
       data:
-        description: "Data to train on: names from bench-depth/nn/datasets.txt or from nn-data runs (their `name`), or run ids, separated by spaces or commas"
+        description: "Data to train on: names (bench-depth/nn/datasets.txt or nn-data names) or run ids, separated by spaces or commas"
         required: true
       train_args:
-        description: "Extra train.py options, as on a command line (the defaults of train.py apply to everything else)"
+        description: "Extra train.py options, as on a command line"
         default: ""
       base:
-        description: "Side B of the bench (a committed net like nn@t5itall, or none)"
-        default: "none"
+        description: "Side B of the bench"
+        default: "nn@t6canon"
       cand:
-        description: "Side A of the bench; {name} stands for this net's name (add variants with +, e.g. nn@{name}+qext_3)"
+        description: "Side A of the bench; {name} stands for this net's name (e.g. nn@{name}+const_CONTACT_DISTANCE_4)"
         default: "nn@{name}"
       depth:
         description: "Search depth of both sides of the bench"
@@ -36,18 +31,9 @@ on:
       minutes:
         description: "How long the bench plays"
         default: "30"
-      hidden:
-        description: "Units in the first layer"
-        default: "64"
       epochs:
         description: "Passes over the data"
         default: "6"
-      lam:
-        description: "Weight of the game result in the training target"
-        default: "0.1"
-      max_pos:
-        description: "Use at most this many positions per board (0 = all)"
-        default: "0"
 
 permissions:
   actions: read
@@ -57,7 +43,7 @@ jobs:
   resolve:
     runs-on: ubuntu-26.04
     outputs:
-      data_run: ${{ steps.r.outputs.ids }}
+      data: ${{ steps.r.outputs.ids }}
       cand: ${{ steps.r.outputs.cand }}
       info: ${{ steps.r.outputs.info }}
     steps:
@@ -69,27 +55,23 @@ jobs:
           NAME: ${{ inputs.name }}
           DATA: ${{ inputs.data }}
           CAND_T: ${{ inputs.cand }}
-          BASE: ${{ inputs.base }}
           TRAIN_ARGS: ${{ inputs.train_args }}
+          EPOCHS: ${{ inputs.epochs }}
         run: |
           case "$NAME" in *[!A-Za-z0-9_]*|"") echo "name must be letters, digits and _ only"; exit 1;; esac
-          ids=$(python3 bench-depth/nn/resolve_data.py --repo "$GITHUB_REPOSITORY" --aliases bench-depth/nn/datasets.txt "$DATA" 2>prov.txt) || { cat prov.txt; exit 1; }
+          ids=$(python3 bench-depth/nn/resolve_data.py "$DATA" 2>prov.txt) || { cat prov.txt; exit 1; }
           { echo "### Data"; cat prov.txt; } | tee -a "$GITHUB_STEP_SUMMARY"
-          cand="${CAND_T//\{name\}/$NAME}"
           echo "ids=$ids" >> "$GITHUB_OUTPUT"
-          echo "cand=$cand" >> "$GITHUB_OUTPUT"
-          echo "info=exp $NAME: trained on [$DATA] = run ids $ids, train.py options [${TRAIN_ARGS:-defaults}]" >> "$GITHUB_OUTPUT"
+          echo "cand=${CAND_T//\{name\}/$NAME}" >> "$GITHUB_OUTPUT"
+          echo "info=exp $NAME: trained on [$DATA] = run ids $ids, $EPOCHS epochs, train.py options [${TRAIN_ARGS:-none}]" >> "$GITHUB_OUTPUT"
 
   train:
     needs: resolve
     uses: ./.github/workflows/nn-train.yml
     with:
-      data_run: ${{ needs.resolve.outputs.data_run }}
+      data: ${{ needs.resolve.outputs.data }}
       tag: ${{ inputs.name }}
-      hidden: ${{ inputs.hidden }}
       epochs: ${{ inputs.epochs }}
-      lam: ${{ inputs.lam }}
-      max_pos: ${{ inputs.max_pos }}
       extra_args: ${{ inputs.train_args }}
 
   bench:
@@ -104,16 +86,3 @@ jobs:
       weights_tag: ${{ inputs.name }}
       suffix: ${{ inputs.name }}
       info: ${{ needs.resolve.outputs.info }}
-
-  digest:
-    needs: [resolve, bench]
-    if: ${{ !cancelled() && needs.bench.result == 'success' }}
-    runs-on: ubuntu-26.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: summary-${{ inputs.name }}
-          path: bench_summary
-      - name: Digest
-        run: python3 bench-depth/nn/digest.py bench_summary/summary.md --name "${{ inputs.name }}" --run "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" | tee -a "$GITHUB_STEP_SUMMARY"

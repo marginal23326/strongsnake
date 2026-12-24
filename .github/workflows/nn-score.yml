@@ -1,5 +1,5 @@
 # Scores nets on a yardstick (bench-depth/nn/score.py): an nn-data run with a deeper teacher that no net is trained on. Minutes instead of a bench.
-#   gh workflow run nn-score.yml -R <repo> -f data=yard -f nets="t5it2all t5c t5b_sh2"
+#   gh workflow run nn-score.yml -R <repo> -f data=yard -f nets="t6canon t9a t9b"
 # A net is a committed folder bench-depth/nn/weights/<tag>/, or one that an nn-exp run of that name made. The first one is the reference.
 name: nn-score
 run-name: score ${{ inputs.data }} | ${{ inputs.nets }}
@@ -35,11 +35,7 @@ jobs:
       - name: Install
         run: pip install --break-system-packages numpy torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
       - name: Download the yardstick
-        run: |
-          ids=$(python3 bench-depth/nn/resolve_data.py --repo "$GITHUB_REPOSITORY" --aliases bench-depth/nn/datasets.txt "$DATA")
-          for id in $ids; do
-            gh run download "$id" -R "$GITHUB_REPOSITORY" -p "data-*" -D "yard_data/$id"
-          done
+        run: python3 bench-depth/nn/resolve_data.py --download yard_data "$DATA"
       - name: Collect the nets
         run: |
           gh run list -R "$GITHUB_REPOSITORY" -w nn-exp.yml -L 300 --json databaseId,displayTitle > runs.json
@@ -57,6 +53,7 @@ jobs:
             printf -- '--net\n%s=%s\n' "$tag" "$file" >> nets.txt
           done
       - name: Score
+        shell: bash   # pipefail: a failure in front of `tee` must fail the step
         run: |
           mapfile -t args < nets.txt
           python3 bench-depth/nn/score.py --data yard_data --board "${{ matrix.board }}" "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"

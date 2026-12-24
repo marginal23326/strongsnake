@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       cand:
-        description: "Variant under test (see bench-depth/prepare.sh), combinations with +; rev_<sha> works here too"
+        description: "Variant under test (bench-depth/prepare.py), combinations with +"
         default: "none"
       base:
         description: "Reference variant"
@@ -42,14 +42,14 @@ jobs:
         working-directory: bench-depth
         run: |
           rustup update stable --no-self-update
-          bash prepare.sh
+          python3 prepare.py
           cargo build --release --manifest-path harness/Cargo.toml
       - name: Measure
         working-directory: bench-depth
+        shell: bash   # pipefail: a failure in front of `tee` must fail the step
         run: |
-          W="${{ matrix.board }}"; W="${W%x*}"; H="${{ matrix.board }}"; H="${H#*x}"
           {
             echo "### Cost: cand = $CAND, base = $BASE, board ${{ matrix.board }}"
             echo
-            ./harness/target/release/harness cost 1 "${{ inputs.games }}" "$W" "$H" "${{ inputs.depth }}" "${{ inputs.max_turns }}"
+            ./harness/target/release/harness cost seed=1 games="${{ inputs.games }}" board="${{ matrix.board }}" depth="${{ inputs.depth }}" turns="${{ inputs.max_turns }}"
           } | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs `harness gen` workers (one per core) for a number of minutes and leaves one gzip file of positions per worker.
 
-  python3 nn/gen.py --shard K [--workers 3] [--boards 11x11,16x9] [--depth 4] [--teacher 0] [--every 12] [--explore 2] [--leaf 0] [--leaf-dev 0] [--weak-depth 0 --weak-pct 50] [--close 0] [--minutes 20] --out data
+  python3 nn/gen.py --shard K --run N --out DIR [--boards 11x11,16x9] [--depth 2] [--teacher 6] ...      (--help for the rest)
 
 The record layout is described at the top of harness/src/datagen.rs. Seeds of worker k of run number R start at 5_000_000 + R * 6_000_000 +
 k * 100_000, so no two workers, shards or runs share a game."""
@@ -17,17 +17,15 @@ def main():
     p.add_argument("--shard", type=int, default=0)
     p.add_argument("--workers", type=int, default=3)
     p.add_argument("--boards", default="11x11,16x9")
-    p.add_argument("--depth", type=int, default=4)
-    p.add_argument("--teacher", type=int, default=0)
-    p.add_argument("--every", type=int, default=12)
+    p.add_argument("--depth", type=int, default=2, help="search depth of both snakes (their score is recorded too)")
+    p.add_argument("--teacher", type=int, default=6, help="depth of the search that labels the sampled positions")
+    p.add_argument("--every", type=int, default=12, help="a position is sampled every this many turns")
     p.add_argument("--explore", type=float, default=2.0, help="percent of moves played at random (among moves that do not die at once)")
-    p.add_argument("--leaf", type=float, default=0.0, help="tree samples per sampled position (positions a few random turns away from it, labelled by the teacher; see datagen.rs)")
-    p.add_argument("--leaf-dev", type=float, default=0.0, help="> 0: tree samples are reached by searched moves (at --depth) with one forced random move and this percent of other random moves, instead of random play")
-    p.add_argument("--weak-depth", type=int, default=0, help="> 0: in --weak-pct percent of the games one snake (chosen at random) searches only to this depth, so the game is a mismatch (the records are as always; see datagen.rs)")
-    p.add_argument("--weak-pct", type=float, default=50.0, help="with --weak-depth: percent of the games that have a weak snake")
-    p.add_argument("--close", type=int, default=0, help=">= 4: the snakes start on random squares with an even head distance of 4 to this, instead of the standard start")
-    p.add_argument("--teacher-eat", type=int, default=100, help="eat reward in the teacher's search, percent of the engine's (0 = labels without it; see datagen.rs)")
-    p.add_argument("--minutes", type=int, default=20)
+    p.add_argument("--leaf", type=float, default=1.0, help="tree samples per sampled position (positions a few turns away from it, labelled by the teacher; see datagen.rs)")
+    p.add_argument("--leaf-dev", type=float, default=15.0, help="> 0: tree samples are reached by searched moves with one forced random move and this percent of other random moves; 0 = by random play")
+    p.add_argument("--close", type=int, default=0, help=">= 4: the snakes start on random squares with an even head distance of 4 to this")
+    p.add_argument("--teacher-eat", type=int, default=100, help="eat reward in the teacher's search, percent of the engine's (0 = labels without it)")
+    p.add_argument("--minutes", type=int, default=90)
     p.add_argument("--max-turns", type=int, default=1500)
     p.add_argument("--max-games", type=int, default=10_000_000)
     p.add_argument("--run", type=int, default=0, help="number of this data run (nn-data gives the workflow's run number): runs with different numbers play different games")
@@ -47,8 +45,9 @@ def main():
         raw = f"{a.out}/pos_{w}x{h}_{k:03d}.bin"
         if os.path.exists(raw):
             os.remove(raw)
-        cmd = [BIN, "gen", str(seed_base + k * SEED_STRIDE), str(a.max_games), w, h, str(a.max_turns), str(a.depth), str(a.teacher),
-               str(a.every), str(a.explore), str(a.leaf), str(a.minutes * 60), raw, str(a.leaf_dev), str(a.weak_depth), str(a.weak_pct), str(a.close), str(a.teacher_eat)]
+        cmd = [BIN, "gen", f"seed={seed_base + k * SEED_STRIDE}", f"games={a.max_games}", f"board={w}x{h}", f"turns={a.max_turns}", f"depth={a.depth}",
+               f"teacher={a.teacher}", f"every={a.every}", f"explore={a.explore}", f"leaf={a.leaf}", f"leaf_dev={a.leaf_dev}", f"close={a.close}",
+               f"teacher_eat={a.teacher_eat}", f"secs={a.minutes * 60}", f"out={raw}"]
         procs.append((subprocess.Popen(cmd), raw))
     bad = 0
     for proc, raw in procs:
