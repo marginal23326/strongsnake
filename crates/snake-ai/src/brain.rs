@@ -40,6 +40,7 @@ thread_local! {
 /// games) never wait for each other; one search at a time always gets the same table back.
 static SPARE_TTS: Mutex<Vec<Arc<TranspositionTable>>> = Mutex::new(Vec::new());
 static WORKER_POOL: OnceLock<Mutex<WorkerPool>> = OnceLock::new();
+static NEVER_STOPPED: AtomicBool = AtomicBool::new(false);
 
 fn get_worker_pool() -> &'static Mutex<WorkerPool> {
     WORKER_POOL.get_or_init(|| Mutex::new(WorkerPool::new()))
@@ -276,6 +277,9 @@ fn execute_search_task<const W: usize, const N: usize>(
     );
     if thread_id == 0 {
         task.stop.store(true, Ordering::Relaxed);
+        // The flag is for the helpers. The hopeful-move step below searches too, and must not be cut off by it.
+        search_ctx.stop = &NEVER_STOPPED;
+        search_ctx.aborted = false;
     }
 
     if thread_id == 0
