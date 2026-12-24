@@ -252,8 +252,8 @@ impl SnakeGuiApp {
                 let opts = ArenaOptions {
                     games: self.arena_games,
                     seed: self.arena_seed,
-                    width: 16,
-                    height: 9,
+                    width: 11,
+                    height: 11,
                     max_turns: 2000,
                     opponent: self.arena_opponent.clone(),
                     self_play: self.arena_self_play,

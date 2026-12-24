@@ -15,7 +15,7 @@ on:
         default: "90"
       boards:
         description: "Comma-separated boards"
-        default: "11x11,16x9"
+        default: "11x11,9x9"
       start:
         description: "Start values, name=value,... (empty = the engine's defaults); names: bench-depth/tune/src/main.rs"
         default: ""

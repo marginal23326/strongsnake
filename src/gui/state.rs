@@ -93,7 +93,7 @@ impl SnakeGuiApp {
     pub(super) fn new(cfg: AiConfig) -> Self {
         let rust_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let scenario_dir = default_scenario_dir(&rust_root);
-        let (state, rng) = build_playground_state(16, 9, 1);
+        let (state, rng) = build_playground_state(11, 11, 1);
 
         Self {
             playground_depth: cfg.max_depth.max(1),

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tunes eval weights on game results (SPSA): every step plays theta+delta against theta-delta and moves theta towards the winner.
 
-  python3 spsa.py run --out state.json [--depth 4] [--minutes 90] [--workers 3] [--boards 11x11,16x9]
+  python3 spsa.py run --out state.json [--depth 4] [--minutes 90] [--workers 3] [--boards 11x11,9x9]
                       [--start name=v,...] [--only name,...] [--rate 0.3]
   python3 spsa.py merge DIR_OR_FILES...      average the states of independent runs and print the result
   python3 spsa.py ab "name=v,..." ["name=v,..."] [--depth 4] [--minutes 10]     quick A vs B match, Elo with 95% interval
@@ -158,7 +158,7 @@ def main():
     common.add_argument("--depth", type=int, default=4)
     common.add_argument("--minutes", type=float, default=90)
     common.add_argument("--workers", type=int, default=3)
-    common.add_argument("--boards", default="11x11,16x9")
+    common.add_argument("--boards", default="11x11,9x9")
     r = sub.add_parser("run", parents=[common])
     r.add_argument("--out", required=True)
     r.add_argument("--start", default="")

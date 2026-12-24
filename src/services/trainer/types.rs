@@ -38,7 +38,7 @@ impl TrainerOptions {
     pub const DEFAULT_GENS: usize = 40;
     pub const DEFAULT_PAIRS: usize = 48;
     pub const DEFAULT_DEPTH: usize = 5;
-    pub const DEFAULT_BOARDS_RAW: &'static str = "11x11,16x9";
+    pub const DEFAULT_BOARDS_RAW: &'static str = "11x11";
     pub const DEFAULT_MAX_TURNS: u32 = 1500;
     pub const DEFAULT_SIGMA: f64 = 0.3;
     pub const DEFAULT_SIGMA_END: f64 = 0.08;

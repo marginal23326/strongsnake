@@ -85,4 +85,5 @@ jobs:
       base: ${{ inputs.base }}
       weights_tag: ${{ inputs.name }}
       suffix: ${{ inputs.name }}
+      boards: "11x11,16x9" # the nets are trained for these two
       info: ${{ needs.resolve.outputs.info }}

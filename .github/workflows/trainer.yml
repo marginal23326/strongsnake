@@ -33,7 +33,7 @@ on:
         default: "3000"
       boards:
         description: "Comma-separated boards the pairs cycle through"
-        default: "11x11,16x9"
+        default: "11x11"
       max_turns:
         description: "Turn cap"
         default: "1500"

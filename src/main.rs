@@ -228,7 +228,7 @@ struct TrainerCliArgs {
     pairs: usize,
     #[arg(long, value_parser = parse_positive_usize, help = "Search depth of both sides")]
     depth: Option<usize>,
-    #[arg(long, default_value = TrainerOptions::DEFAULT_BOARDS_RAW, help = "Comma-separated boards, e.g. 11x11,16x9")]
+    #[arg(long, default_value = TrainerOptions::DEFAULT_BOARDS_RAW, help = "Comma-separated boards, e.g. 11x11,9x9")]
     boards: String,
     #[arg(long, default_value_t = TrainerOptions::DEFAULT_MAX_TURNS)]
     max_turns: u32,

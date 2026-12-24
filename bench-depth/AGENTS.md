@@ -53,7 +53,7 @@ cd bench-depth && CAND=nn@t6canon python3 prepare.py && cargo build --release --
 ## Reading results
 
 - One bench is noisy, about +-10 Elo. Decide on the interval, and repeat or lengthen a run before trusting a small gain. Both boards
-  (11x11, 16x9) are reported; a change can help one and hurt the other.
+  (11x11, 9x9) are reported; a change can help one and hurt the other.
 - `depth=N` compares at equal depth. A variant that costs time per node needs `depth_cand=N~M` (a time-matched mix); `cost-diag` says
   whether it does.
 - The first line of an `nn-exp` summary says which data and options made the net.

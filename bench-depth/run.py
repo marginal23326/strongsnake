@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Equal-depth strength test of two engine builds (prepare.py makes them; harness/ plays them).
 
-  python3 run.py play --shard K --out DIR [--depth 5] [--depth-cand 4~5] [--boards 11x11,16x9] [--minutes 60] [--max-turns 1500]
+  python3 run.py play --shard K --out DIR [--depth 5] [--depth-cand 4~5] [--boards 11x11,9x9] [--minutes 60] [--max-turns 1500]
                       [--threads-cand 1] [--threads-base 1]
   python3 run.py summarize DIR [--cand NAME --base NAME --max-turns N]      markdown tables from every result file under DIR
 
@@ -168,7 +168,7 @@ def main():
     p.add_argument("--depth-cand", default="", help="depth of side A when it should differ: 7, or 7~8 for a time-matched mix")
     p.add_argument("--threads-cand", type=int, default=1)
     p.add_argument("--threads-base", type=int, default=1)
-    p.add_argument("--boards", default="11x11,16x9")
+    p.add_argument("--boards", default="11x11,9x9")
     p.add_argument("--minutes", type=int, default=60, help="stop starting new pairs after this long")
     p.add_argument("--max-pairs", type=int, default=50000)
     p.add_argument("--max-turns", type=int, default=1500)

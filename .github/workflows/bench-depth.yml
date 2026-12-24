@@ -21,8 +21,8 @@ on:
         description: "Search threads of side B"
         default: "1"
       boards:
-        description: "Comma-separated boards; workers cycle through them (e.g. 11x11,11x11,16x9 weights 11x11 double). Listing a board twice gives it twice the workers"
-        default: "11x11,16x9"
+        description: "Comma-separated boards; workers cycle through them (e.g. 11x11,11x11,9x9 weights 11x11 double). Listing a board twice gives it twice the workers"
+        default: "11x11,9x9"
       minutes:
         description: "How long each worker keeps playing new pairs (the job also needs a few minutes to build and upload)"
         default: "60"
@@ -63,7 +63,7 @@ on:
         default: "1"
       boards:
         type: string
-        default: "11x11,16x9"
+        default: "11x11,9x9"
       minutes:
         type: string
         default: "60"
