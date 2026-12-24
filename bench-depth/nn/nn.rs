@@ -716,7 +716,7 @@ mod tests {
         for &(w, h, bytes) in TESTS {
             let net = nets.iter().find(|n| n.w == w && n.h == h).expect("no net for the test board");
             for Case { p, expected, food, me, enemy, hand, owners } in cases(w, h, bytes) {
-                let mut grid = Grid::<7, 448>::from_state(w, h, &food, &me.body, &enemy.body);
+                let mut grid = Grid::<3, 192>::from_state(w, h, &food, &me.body, &enemy.body);
                 let (v, mine, theirs) = eval_voronoi(&mut grid, &me, &enemy);
                 // The territory the data holds is the one the engine computes now.
                 for (i, &owner) in owners.iter().enumerate() {
@@ -747,7 +747,7 @@ mod tests {
             let items: Vec<_> = cases(w, h, bytes)
                 .into_iter()
                 .map(|c| {
-                    let mut grid = Grid::<7, 448>::from_state(w, h, &c.food, &c.me.body, &c.enemy.body);
+                    let mut grid = Grid::<3, 192>::from_state(w, h, &c.food, &c.me.body, &c.enemy.body);
                     let (v, mine, theirs) = eval_voronoi(&mut grid, &c.me, &c.enemy);
                     (grid, c.me, c.enemy, v, mine, theirs, c.hand)
                 })

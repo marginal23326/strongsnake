@@ -80,7 +80,7 @@ mod eng {
     /// Who owns each cell (0 nobody, 1 snake 0, 2 snake 1) in the Voronoi territory the eval uses, and the turn each front first reaches food.
     pub fn territory(p: &Pos) -> (Vec<u8>, i32, i32) {
         let (me, enemy, food) = view(p, 0);
-        let mut grid = Grid::<7, 448>::from_state(p.w, p.h, &food, &me.body, &enemy.body);
+        let mut grid = Grid::<3, 192>::from_state(p.w, p.h, &food, &me.body, &enemy.body);
         let (v, mine, theirs) = eval_voronoi(&mut grid, &me, &enemy);
         let owner = (0..(p.w * p.h) as usize).map(|i| if mine.get(i) { 1 } else if theirs.get(i) { 2 } else { 0 }).collect();
         (owner, v.my_food_turn, v.en_food_turn)
@@ -91,7 +91,7 @@ mod eng {
     pub fn eval(p: &Pos, i: usize) -> i32 {
         let c = AiConfig::default();
         let (me, enemy, food) = view(p, i);
-        let mut grid = Grid::<7, 448>::from_state(p.w, p.h, &food, &me.body, &enemy.body);
+        let mut grid = Grid::<3, 192>::from_state(p.w, p.h, &food, &me.body, &enemy.body);
         snake_ai_base::nn::hand_only(|| evaluate(&mut grid, &me, &enemy, &c))
     }
 }

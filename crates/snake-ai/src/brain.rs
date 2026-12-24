@@ -313,7 +313,6 @@ fn worker_loop(thread_id: usize, rx: mpsc::Receiver<WorkerCommand>) {
                     // WorkerTask::Task256(t) => execute_search_task(thread_id, t, &mut history),
                     // WorkerTask::Task320(t) => execute_search_task(thread_id, t, &mut history),
                     // WorkerTask::Task384(t) => execute_search_task(thread_id, t, &mut history),
-                    WorkerTask::Task448(t) => execute_search_task(thread_id, t, &mut history),
                 };
                 let _ = result_tx.send(result);
             }
@@ -379,13 +378,8 @@ macro_rules! build_worker_tasks {
 }
 
 build_worker_tasks! {
-    // Task64 => (1, 64),
     Task128 => (2, 128),
     Task192 => (3, 192),
-    // Task256 => (4, 256),
-    // Task320 => (5, 320),
-    // Task384 => (6, 384),
-    Task448 => (7, 448),
 }
 
 pub fn decide_move(me: AgentState, enemy: AgentState, foods: &[Point], cols: i32, rows: i32, cfg: &AiConfig) -> Decision {
@@ -411,7 +405,7 @@ fn decide_move_with_options(
     match required_words {
         0..=2 => decide_move_inner::<2, 128>(me, enemy, foods, cols, rows, cfg, build_debug),
         3 => decide_move_inner::<3, 192>(me, enemy, foods, cols, rows, cfg, build_debug),
-        _ => decide_move_inner::<7, 448>(me, enemy, foods, cols, rows, cfg, build_debug),
+        _ => panic!("boards over 192 cells are not supported ({cols}x{rows})"),
     }
 }
 

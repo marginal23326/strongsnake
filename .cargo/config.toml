@@ -1,2 +1,4 @@
 [build]
 rustflags = ["-C", "target-cpu=native"]
+# Doctests and docs are compiled by rustdoc, which needs the same flags: the engine does not build without AVX2.
+rustdocflags = ["-C", "target-cpu=native"]
