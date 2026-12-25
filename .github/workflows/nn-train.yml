@@ -22,6 +22,9 @@ on:
       extra_args:
         description: "More train.py options, as on a command line (see its --help)"
         default: ""
+      eval:
+        description: "Hand eval to train the net on, as a bench-depth variant (empty or none = the engine's)"
+        default: ""
 
   workflow_call:   # used by nn-exp; the same inputs
     inputs:
@@ -38,6 +41,9 @@ on:
         type: string
         default: "6"
       extra_args:
+        type: string
+        default: ""
+      eval:
         type: string
         default: ""
 
@@ -62,6 +68,17 @@ jobs:
         run: pip install --break-system-packages numpy torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
       - name: Download positions
         run: python3 bench-depth/nn/resolve_data.py --download nn_data "$DATA"
+      # The net corrects the hand eval, so the positions get the one of today's engine (or of `eval`), whatever they were made with.
+      - name: Compute the hand eval of the positions again
+        working-directory: bench-depth
+        env:
+          BASE: ${{ inputs.eval }}
+        run: |
+          rustup update stable --no-self-update
+          python3 prepare.py
+          cargo build --release --manifest-path harness/Cargo.toml
+          python3 nn/rescore.py ../nn_data | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
       - name: Train
         working-directory: bench-depth
         shell: bash   # pipefail: a failure in front of `tee` must fail the step
@@ -70,11 +87,12 @@ jobs:
           | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Check that the engine computes what train.py computed
         working-directory: bench-depth
+        env:
+          EVAL: ${{ inputs.eval }}
         run: |
-          rustup update stable --no-self-update
           mkdir -p nn/weights/check
           cp weights/nn_${{ matrix.board }}.* nn/weights/check/
-          CAND=nn@check python3 prepare.py
+          CAND="${EVAL:+$EVAL+}nn@check" python3 prepare.py
           cd cand && cargo test --release -p snake-ai-cand nn
       - uses: ./.github/actions/upload
         if: ${{ !cancelled() }}   # also when the check above fails, so the net can be looked at

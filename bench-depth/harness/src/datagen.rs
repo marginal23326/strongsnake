@@ -43,8 +43,11 @@
 //! rewards for the eating on its line (some 6 to 13 territory cells for each), and the engine adds the same reward again when it searches with a net
 //! trained on such a score; 0 labels positions without it. The games themselves are played as always.
 //!
-//! bench-depth/nn/train.py reads these files.
-use std::{io::Write, time::Instant};
+//! bench-depth/nn/train.py reads these files. `harness rescore` (nn/rescore.py) replaces their hand eval with the current one.
+use std::{
+    io::{Read, Write},
+    time::Instant,
+};
 
 use snake_domain::{Direction, FoodSettings, GameState, LcgRng, Point, SNAKE_START_SIZE, SimConfig, Snake, place_initial_standard_food, simulate_turn};
 
@@ -253,6 +256,71 @@ fn record(turn: u32, p: &Pos, scores: [i32; 2], evals: [i32; 2], teacher: [i32; 
         r.extend_from_slice(&c.to_le_bytes());
     }
     r
+}
+
+/// The position of a record. A stacked segment is not written (only the highest k of its square is), so every k without a square of its own lies
+/// where the next recorded one does.
+fn position(w: i32, h: i32, r: &[u8]) -> Pos {
+    let mut food = Vec::new();
+    let mut seen: [Vec<(usize, (i32, i32))>; 2] = [Vec::new(), Vec::new()];
+    for i in 0..(w * h) as usize {
+        let c = u16::from_le_bytes([r[HEADER + 2 * i], r[HEADER + 2 * i + 1]]) & 0xFFF;
+        let at = (i as i32 % w, i as i32 / w);
+        match c >> 8 {
+            0 if c == 1 => food.push(at),
+            0 => {}
+            s => seen[s as usize - 1].push(((c & 0xFF) as usize, at)),
+        }
+    }
+    let body = std::array::from_fn(|s| {
+        seen[s].sort_by_key(|&(k, _)| k);
+        let len = u16::from_le_bytes([r[10 + 2 * s], r[11 + 2 * s]]) as usize;
+        let mut body = Vec::with_capacity(len);
+        for &(k, at) in &seen[s] {
+            body.resize(k + 1, at);
+        }
+        assert_eq!(body.len(), len, "a record whose squares do not add up to its snake's length");
+        body
+    });
+    Pos { w, h, body, health: [r[8] as i32, r[9] as i32], food }
+}
+
+/// `harness rescore < data > data`: the same records with the hand eval, the territory and the first food turns as the `base` build computes them
+/// now, so that data can be trained on with another hand eval than the one it was made with. The labels (search scores, teacher, results) stay.
+pub fn rescore(args: Args) {
+    args.finish();
+    let mut data = Vec::new();
+    std::io::stdin().read_to_end(&mut data).expect("cannot read the data");
+    let (mut at, mut records, mut changed) = (0, 0u64, 0u64);
+    while data.len() - at >= HEADER {
+        let (w, h) = (data[at] as i32, data[at + 1] as i32);
+        let size = HEADER + 2 * (w * h) as usize;
+        if w == 0 || h == 0 {
+            fail("not a data file");
+        }
+        if data.len() - at < size {
+            break; // cut off by a killed worker: train.py drops it too
+        }
+        let r = &mut data[at..at + size];
+        let pos = position(w, h, r);
+        let evals = [0, 1].map(|i| eng::eval(&pos, i));
+        let recorded = [24, 28].map(|o| i32::from_le_bytes(r[o..o + 4].try_into().unwrap()));
+        changed += (evals != recorded) as u64;
+        let (owner, ft0, ft1) = eng::territory(&pos);
+        r[24..28].copy_from_slice(&evals[0].to_le_bytes());
+        r[28..32].copy_from_slice(&evals[1].to_le_bytes());
+        for (o, t) in [(40, ft0), (42, ft1)] {
+            r[o..o + 2].copy_from_slice(&(t.clamp(0, i16::MAX as i32) as i16).to_le_bytes());
+        }
+        for (i, &o) in owner.iter().enumerate() {
+            let c = &mut r[HEADER + 2 * i + 1]; // the high byte: bits 12-13 of the cell are its bits 4-5
+            *c = (*c & 0xCF) | (o << 4);
+        }
+        at += size;
+        records += 1;
+    }
+    std::io::stdout().write_all(&data).expect("cannot write the data");
+    eprintln!("{records} {changed}");
 }
 
 pub fn run(mut args: Args) {

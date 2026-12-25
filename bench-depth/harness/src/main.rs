@@ -3,6 +3,7 @@
 //!
 //!   harness match seed=N pairs=N board=WxH turns=N a=ENGINE:DEPTH b=ENGINE:DEPTH secs=S      (run.py calls this)
 //!   harness gen   ...training positions, see datagen.rs                                       (nn/gen.py calls this)
+//!   harness rescore  < data > data: the hand eval of recorded positions computed again (nn/rescore.py)
 //!   harness cost  ...nodes and time per node of both builds on the same positions, see cost.rs
 //!
 //! ENGINE is `base` or `cand`. DEPTH is a number, or `7~8` for a time-matched mix (each move is searched at 8 with a probability that makes
@@ -344,7 +345,8 @@ fn main() {
     match mode.as_str() {
         "match" => run_match(args),
         "gen" => datagen::run(args),
+        "rescore" => datagen::rescore(args),
         "cost" => cost::run(args),
-        _ => fail("the mode is match, gen or cost"),
+        _ => fail("the mode is match, gen, rescore or cost"),
     }
 }

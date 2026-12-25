@@ -22,6 +22,7 @@ dispatches the runs and pastes the summaries back.
 | `nn/nn.rs` | the engine side of the learned eval (copied into the engine by `prepare.py`) |
 | `nn/train.py`, `fastcells.{py,c}` | the trainer. The features are defined in all of `nn.rs`, `train.py` and `fastcells.c`: change them together |
 | `nn/gen.py`, `resolve_data.py`, `datasets.txt` | data generation; names of data runs and their download |
+| `nn/rescore.py` | computes the hand eval of recorded positions again (`nn-train` does it before every training) |
 | `nn/score.py` | scores nets on a yardstick data set in minutes |
 | `nn/weights/<tag>/` | committed nets, used as `nn@<tag>`: `first` (the first one), `t5it2all`, `t6canon` (the current base) |
 | `spsa.py`, `tune/` | tunes eval weights on game results (`spsa.yml` applies `patches/eval.patch` first) |

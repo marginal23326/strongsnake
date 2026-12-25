@@ -34,6 +34,9 @@ on:
       epochs:
         description: "Passes over the data"
         default: "6"
+      eval:
+        description: "Hand eval the net is trained on and benched with, as a bench-depth variant (empty = the engine's)"
+        default: ""
 
 permissions:
   actions: read
@@ -57,13 +60,16 @@ jobs:
           CAND_T: ${{ inputs.cand }}
           TRAIN_ARGS: ${{ inputs.train_args }}
           EPOCHS: ${{ inputs.epochs }}
+          EVAL: ${{ inputs.eval }}
         run: |
           case "$NAME" in *[!A-Za-z0-9_]*|"") echo "name must be letters, digits and _ only"; exit 1;; esac
           ids=$(python3 bench-depth/nn/resolve_data.py "$DATA" 2>prov.txt) || { cat prov.txt; exit 1; }
           { echo "### Data"; cat prov.txt; } | tee -a "$GITHUB_STEP_SUMMARY"
           echo "ids=$ids" >> "$GITHUB_OUTPUT"
-          echo "cand=${CAND_T//\{name\}/$NAME}" >> "$GITHUB_OUTPUT"
-          echo "info=exp $NAME: trained on [$DATA] = run ids $ids, $EPOCHS epochs, train.py options [${TRAIN_ARGS:-none}]" >> "$GITHUB_OUTPUT"
+          cand=${CAND_T//\{name\}/$NAME}
+          case "$EVAL" in ""|none) ;; *) cand="$EVAL+$cand" ;; esac
+          echo "cand=$cand" >> "$GITHUB_OUTPUT"
+          echo "info=exp $NAME: trained on [$DATA] = run ids $ids, $EPOCHS epochs, train.py options [${TRAIN_ARGS:-none}], hand eval [${EVAL:-none}]" >> "$GITHUB_OUTPUT"
 
   train:
     needs: resolve
@@ -73,6 +79,7 @@ jobs:
       tag: ${{ inputs.name }}
       epochs: ${{ inputs.epochs }}
       extra_args: ${{ inputs.train_args }}
+      eval: ${{ inputs.eval }}
 
   bench:
     needs: [resolve, train]
