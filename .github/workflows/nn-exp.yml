@@ -37,6 +37,9 @@ on:
       eval:
         description: "Hand eval the net is trained on and benched with, as a bench-depth variant (empty = the engine's)"
         default: ""
+      boards:
+        description: "Boards: a net is trained for each one the data has, and the bench plays them all"
+        default: "11x11,9x9"
 
 permissions:
   actions: read
@@ -49,6 +52,7 @@ jobs:
       data: ${{ steps.r.outputs.ids }}
       cand: ${{ steps.r.outputs.cand }}
       info: ${{ steps.r.outputs.info }}
+      boards: ${{ steps.r.outputs.boards }}
     steps:
       - uses: actions/checkout@v7
       - name: Resolve
@@ -61,6 +65,7 @@ jobs:
           TRAIN_ARGS: ${{ inputs.train_args }}
           EPOCHS: ${{ inputs.epochs }}
           EVAL: ${{ inputs.eval }}
+          BOARDS: ${{ inputs.boards }}
         run: |
           case "$NAME" in *[!A-Za-z0-9_]*|"") echo "name must be letters, digits and _ only"; exit 1;; esac
           ids=$(python3 bench-depth/nn/resolve_data.py "$DATA" 2>prov.txt) || { cat prov.txt; exit 1; }
@@ -69,6 +74,7 @@ jobs:
           cand=${CAND_T//\{name\}/$NAME}
           case "$EVAL" in ""|none) ;; *) cand="$EVAL+$cand" ;; esac
           echo "cand=$cand" >> "$GITHUB_OUTPUT"
+          echo "boards=$(jq -Rc 'gsub(" "; "") | split(",")' <<< "$BOARDS")" >> "$GITHUB_OUTPUT"
           echo "info=exp $NAME: trained on [$DATA] = run ids $ids, $EPOCHS epochs, train.py options [${TRAIN_ARGS:-none}], hand eval [${EVAL:-none}]" >> "$GITHUB_OUTPUT"
 
   train:
@@ -80,6 +86,7 @@ jobs:
       epochs: ${{ inputs.epochs }}
       extra_args: ${{ inputs.train_args }}
       eval: ${{ inputs.eval }}
+      boards: ${{ needs.resolve.outputs.boards }}
 
   bench:
     needs: [resolve, train]
@@ -92,5 +99,5 @@ jobs:
       base: ${{ inputs.base }}
       weights_tag: ${{ inputs.name }}
       suffix: ${{ inputs.name }}
-      boards: "11x11,16x9" # the nets are trained for these two
+      boards: ${{ inputs.boards }}
       info: ${{ needs.resolve.outputs.info }}

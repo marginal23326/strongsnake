@@ -15,7 +15,7 @@ on:
         required: true
       boards:
         description: "Boards to train, as a JSON list (one net each)"
-        default: '["11x11","16x9"]'
+        default: '["11x11","9x9"]'
       epochs:
         description: "Passes over the data"
         default: "6"
@@ -36,7 +36,7 @@ on:
         required: true
       boards:
         type: string
-        default: '["11x11","16x9"]'
+        default: '["11x11","9x9"]'
       epochs:
         type: string
         default: "6"
@@ -64,12 +64,20 @@ jobs:
       DATA: ${{ inputs.data }}
     steps:
       - uses: actions/checkout@v7
-      - name: Install
-        run: pip install --break-system-packages numpy torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
       - name: Download positions
         run: python3 bench-depth/nn/resolve_data.py --download nn_data "$DATA"
+      - name: Is there data for this board
+        id: has
+        run: |
+          n=$(find nn_data -name "pos_${{ matrix.board }}_*" | wc -l)
+          echo "files=$n" >> "$GITHUB_OUTPUT"
+          [ "$n" -gt 0 ] || echo "No ${{ matrix.board }} positions in this data, so no net for that board." | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Install
+        if: steps.has.outputs.files != '0'
+        run: pip install --break-system-packages numpy torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
       # The net corrects the hand eval, so the positions get the one of today's engine (or of `eval`), whatever they were made with.
       - name: Compute the hand eval of the positions again
+        if: steps.has.outputs.files != '0'
         working-directory: bench-depth
         env:
           BASE: ${{ inputs.eval }}
@@ -80,12 +88,14 @@ jobs:
           python3 nn/rescore.py ../nn_data | tee -a "$GITHUB_STEP_SUMMARY"
         shell: bash
       - name: Train
+        if: steps.has.outputs.files != '0'
         working-directory: bench-depth
         shell: bash   # pipefail: a failure in front of `tee` must fail the step
         run: >
           python3 nn/train.py --data ../nn_data --board "${{ matrix.board }}" --out weights --epochs "${{ inputs.epochs }}" ${{ inputs.extra_args }}
           | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Check that the engine computes what train.py computed
+        if: steps.has.outputs.files != '0'
         working-directory: bench-depth
         env:
           EVAL: ${{ inputs.eval }}
@@ -95,7 +105,7 @@ jobs:
           CAND="${EVAL:+$EVAL+}nn@check" python3 prepare.py
           cd cand && cargo test --release -p snake-ai-cand nn
       - uses: ./.github/actions/upload
-        if: ${{ !cancelled() }}   # also when the check above fails, so the net can be looked at
+        if: ${{ !cancelled() && steps.has.outputs.files != '0' }}   # also when the check above fails, so the net can be looked at
         with:
           name: weights-${{ inputs.tag }}-${{ matrix.board }}
           path: bench-depth/weights

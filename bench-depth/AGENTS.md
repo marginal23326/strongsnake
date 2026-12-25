@@ -37,7 +37,7 @@ $repo = "marginal23326/strongsnake"
 # bench a variant against the engine
 gh workflow run bench-depth.yml -R $repo -f depth=5 -f cand=const_CONTACT_DISTANCE_4 -f base=none
 # data (the defaults are the current recipe), then a net trained on named data and benched against the base
-gh workflow run nn-data.yml -R $repo -f name=sh9 -f boards=16x9
+gh workflow run nn-data.yml -R $repo -f name=sh9 -f boards=9x9
 gh workflow run nn-exp.yml -R $repo -f name=t9a -f data="std sh9" -f train_args="--near 3"
 # keep a net that won (then commit its folder)
 .\bench-depth\nn\keep.ps1 t9a

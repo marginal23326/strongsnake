@@ -15,7 +15,7 @@ on:
         default: "nn@t6canon"
       boards:
         description: "Comma-separated boards; workers cycle through them"
-        default: "11x11,16x9"
+        default: "11x11,9x9"
       depth:
         description: "Search depth of both snakes"
         default: "2"

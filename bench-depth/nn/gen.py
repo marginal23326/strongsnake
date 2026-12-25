@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs `harness gen` workers (one per core) for a number of minutes and leaves one gzip file of positions per worker.
 
-  python3 nn/gen.py --shard K --run N --out DIR [--boards 11x11,16x9] [--depth 2] [--teacher 6] ...      (--help for the rest)
+  python3 nn/gen.py --shard K --run N --out DIR [--boards 11x11,9x9] [--depth 2] [--teacher 6] ...      (--help for the rest)
 
 The record layout is described at the top of harness/src/datagen.rs. Seeds of worker k of run number R start at 5_000_000 + R * 6_000_000 +
 k * 100_000, so no two workers, shards or runs share a game."""
@@ -16,7 +16,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--shard", type=int, default=0)
     p.add_argument("--workers", type=int, default=3)
-    p.add_argument("--boards", default="11x11,16x9")
+    p.add_argument("--boards", default="11x11,9x9")
     p.add_argument("--depth", type=int, default=2, help="search depth of both snakes (their score is recorded too)")
     p.add_argument("--teacher", type=int, default=6, help="depth of the search that labels the sampled positions")
     p.add_argument("--every", type=int, default=12, help="a position is sampled every this many turns")
