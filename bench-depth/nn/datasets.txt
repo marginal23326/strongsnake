@@ -9,5 +9,5 @@ lf15 = 49265382140
 # Games played by the net t5lfl1 (depth 4, teacher 6, leaf 1, leaf_dev 15).
 it = 49887355016
 
-# The set t6canon's successors are compared on (it2, sh2, sh3, cl8 are nn-data run names).
-std = mix lf15 it it2 sh3 sh2 cl8
+# The data of the base, t10all (names that have no line here are nn-data run names).
+std = lf15 it it2 sh3 sh2e0 cl8 sh2c sh2x sh2y

@@ -24,7 +24,7 @@ dispatches the runs and pastes the summaries back.
 | `nn/gen.py`, `resolve_data.py`, `datasets.txt` | data generation; names of data runs and their download |
 | `nn/rescore.py` | computes the hand eval of recorded positions again (`nn-train` does it before every training) |
 | `nn/score.py` | scores nets on a yardstick data set in minutes |
-| `nn/weights/<tag>/` | committed nets, used as `nn@<tag>`: `first` (the first one), `t5it2all`, `t6canon` (the current base) |
+| `nn/weights/<tag>/` | committed nets, used as `nn@<tag>`: `first` (the first one), `t5it2all`, `t6canon`, `t10all` (the current base) |
 | `spsa.py`, `tune/` | tunes eval weights on game results (`spsa.yml` applies `patches/eval.patch` first) |
 
 Workflows (`.github/workflows/`): `nn-data` (positions) -> `nn-exp` (= `nn-train` + `bench-depth`); `nn-score`, `cost-diag`, `spsa`.
@@ -79,7 +79,13 @@ Net training, Elo against `t5it2all` at depth 4 (all / 11x11 / 16x9), 2026-12; a
 - Half the data: -9. Half the data with twice the epochs: +8. Training is limited by steps, not by data.
 - Warm start (`--init`, 3 data sets, 2 epochs): +9. Labels from the playing search (`--label score`): +12. One side's labels (`--one-side`):
   +12. Without `mix`: +15. Two depth-2 11x11 sets: +12. All about the control: cheaper data costs little or nothing measurable.
-- Under test on 2026-12-23: `--canon-diag`, `--near 3/5`, 12 epochs, `--lr 2e-3`, newer data.
+- Against `t6canon`: `--near 3` +47 at equal depth and +30 at equal time (`--near 5` +27, `--near 2` +40 at equal depth), 12 epochs +8,
+  `--canon-diag` +3 (not shown), `--lr 2e-3` -16, `--label score --one-side` -8.
+- `t10all` (`--canon-diag --near 3`, 12 epochs, the data of `std`): +72 at equal depth. Adopted.
+  Experiments stay at 6 epochs (half the time); 12 is for the final training.
+- Data from a stronger engine is worth a lot: one new 11x11 run added to the old data gave +30. Teacher 3 did as well as teacher 4, both
+  better than 6. Labels without the eat reward: +9 on 16x9 once, no difference on 11x11.
+- The hand eval a net was trained on must be the one it runs with: other eval weights under `t6canon` lost 119.
 - The best values of `--lr`, `--lam`, `--label-temp`, `--buckets`, `--contact`, `--tree-keep` are noted in `train.py --help`.
 - Depth-3 self-play added to the data: 16x9 +21, 11x11 -11.
 

@@ -12,7 +12,7 @@ on:
         default: ""
       engine:
         description: "Engine variant that plays and labels (bench-depth/prepare.py)"
-        default: "nn@t6canon"
+        default: "nn@t10all"
       boards:
         description: "Comma-separated boards; workers cycle through them"
         default: "11x11,9x9"
@@ -21,7 +21,7 @@ on:
         default: "2"
       teacher:
         description: "Depth of the search that labels the sampled positions"
-        default: "6"
+        default: "3"
       every:
         description: "A position is sampled every this many turns of a game"
         default: "12"
@@ -39,10 +39,10 @@ on:
         default: "0"
       teacher_eat:
         description: "Eat reward in the teacher's search, percent of the engine's (100 = as it is; 0 = labels without it)"
-        default: "100"
+        default: "0"
       minutes:
         description: "How long each worker keeps playing new games"
-        default: "90"
+        default: "30"
       max_turns:
         description: "Turn cap"
         default: "1500"

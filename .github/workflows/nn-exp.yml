@@ -15,10 +15,10 @@ on:
         required: true
       train_args:
         description: "Extra train.py options, as on a command line"
-        default: ""
+        default: "--canon-diag --near 3"
       base:
         description: "Side B of the bench"
-        default: "nn@t6canon"
+        default: "nn@t10all"
       cand:
         description: "Side A of the bench; {name} stands for this net's name (e.g. nn@{name}+const_CONTACT_DISTANCE_4)"
         default: "nn@{name}"
