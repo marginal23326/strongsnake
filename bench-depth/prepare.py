@@ -116,6 +116,7 @@ def apply_nn(crates, tag):
         swap(heur, kept, kept + "    let (nn_mine, nn_theirs) = (my_cells, enemy_cells);\n")
     else:
         swap(heur, "    let voronoi = eval_voronoi(grid, me, enemy).0;\n", "    let (voronoi, nn_mine, nn_theirs) = eval_voronoi(grid, me, enemy);\n")
+    swap(f"{src}/brain.rs", "cfg: Arc::new(cfg.clone()),", "cfg: Arc::new(crate::nn::board_config(cfg, cols, rows)),")
     swap(heur, "\n    score\n}\n", "\n    score += crate::nn::delta(grid, me, enemy, &voronoi, &nn_mine, &nn_theirs, score);\n    score\n}\n")
 
 

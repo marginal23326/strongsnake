@@ -30,11 +30,16 @@
 //! come after the board's. The cells off the board are summed into one row per head square when the net is loaded.
 use std::{cell::Cell, mem::MaybeUninit, sync::OnceLock};
 
-use crate::{bitboard::BitBoard, grid::Grid, model::AgentState, voronoi::VoronoiResult};
+use crate::{bitboard::BitBoard, config::AiConfig, grid::Grid, model::AgentState, voronoi::VoronoiResult};
 
 /// The correction is never more than this many logits, whatever the scale of the hand eval. train.py has no limit, so this only guards against
 /// wild outputs. (A limit of 100 territory cells, about 0.65 logits on 11x11, cost 15 Elo there.)
 const NN_CAP_LOGITS: f32 = 2.0;
+
+/// The eat reward on a board with a net, in percent of the engine's: the net already values length, and the search adds the reward on top.
+/// Benched with `t11fresh`: the best values differ a lot between the boards (+24 Elo on 11x11, +10 on 9x9 over 100 percent).
+const EAT_PERCENT_11X11: i64 = 35;
+const EAT_PERCENT_9X9: i64 = 160;
 
 /// Dense numbers fed to the net.
 const N_SCALARS: usize = 12;
@@ -639,6 +644,24 @@ impl Net {
     }
 }
 
+fn nets() -> &'static [Net] {
+    NETS.get_or_init(|| WEIGHTS.iter().map(|&(_, _, bytes)| parse(bytes)).collect())
+}
+
+/// The config a move is searched with: the engine's, with the eat reward of the board where it has a net.
+pub fn board_config(cfg: &AiConfig, w: i32, h: i32) -> AiConfig {
+    let mut c = cfg.clone();
+    let percent = match (w, h) {
+        (11, 11) => EAT_PERCENT_11X11,
+        (9, 9) => EAT_PERCENT_9X9,
+        _ => 100,
+    };
+    if nets().iter().any(|n| n.w == w && n.h == h) {
+        c.scores.eat_reward = (c.scores.eat_reward as i64 * percent / 100) as i32;
+    }
+    c
+}
+
 /// How much to add to the static score `hand` of this position (0 when there is no net for the board).
 #[allow(clippy::too_many_arguments)]
 pub fn delta<const W: usize, const N: usize>(
@@ -647,8 +670,7 @@ pub fn delta<const W: usize, const N: usize>(
     if HAND_ONLY.with(|h| h.get()) {
         return 0;
     }
-    let nets = NETS.get_or_init(|| WEIGHTS.iter().map(|&(_, _, bytes)| parse(bytes)).collect());
-    let Some(net) = nets.iter().find(|n| n.w == grid.width && n.h == grid.height) else {
+    let Some(net) = nets().iter().find(|n| n.w == grid.width && n.h == grid.height) else {
         return 0;
     };
     let logit = net.forward(grid, me, enemy, v, mine, theirs, hand);
