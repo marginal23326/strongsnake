@@ -124,19 +124,21 @@ jobs:
         with:
           pattern: weights-${{ inputs.weights_tag }}-*
           path: trial_nets
+          merge-multiple: true   # without it, one board's net (a single artifact) lands elsewhere than two boards' nets
       - name: Fetch trial nets (made by an earlier run)
         if: ${{ inputs.weights_tag != '' && inputs.weights_run != '' }}
         uses: actions/download-artifact@v8
         with:
           pattern: weights-${{ inputs.weights_tag }}-*
           path: trial_nets
+          merge-multiple: true   # without it, one board's net (a single artifact) lands elsewhere than two boards' nets
           run-id: ${{ inputs.weights_run }}
           github-token: ${{ github.token }}
       - name: Place trial nets
         if: ${{ inputs.weights_tag != '' }}
         run: |
           mkdir -p "bench-depth/nn/weights/${{ inputs.weights_tag }}"
-          cp trial_nets/*/nn_* "bench-depth/nn/weights/${{ inputs.weights_tag }}/"
+          cp trial_nets/nn_* "bench-depth/nn/weights/${{ inputs.weights_tag }}/"
           ls -l "bench-depth/nn/weights/${{ inputs.weights_tag }}"
       - name: Build
         working-directory: bench-depth
