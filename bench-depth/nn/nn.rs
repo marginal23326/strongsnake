@@ -32,8 +32,9 @@ use std::{cell::Cell, mem::MaybeUninit, sync::OnceLock};
 
 use crate::{bitboard::BitBoard, grid::Grid, model::AgentState, voronoi::VoronoiResult};
 
-/// The correction never moves the score by more than this (100 territory cells at the default unit).
-const NN_CAP: f32 = 326_500.0;
+/// The correction is never more than this many logits, whatever the scale of the hand eval. train.py has no limit, so this only guards against
+/// wild outputs. (A limit of 100 territory cells, about 0.65 logits on 11x11, cost 15 Elo there.)
+const NN_CAP_LOGITS: f32 = 2.0;
 
 /// Dense numbers fed to the net.
 const N_SCALARS: usize = 12;
@@ -651,7 +652,7 @@ pub fn delta<const W: usize, const N: usize>(
         return 0;
     };
     let logit = net.forward(grid, me, enemy, v, mine, theirs, hand);
-    (logit * net.eval_per_logit).clamp(-NN_CAP, NN_CAP) as i32
+    (logit.clamp(-NN_CAP_LOGITS, NN_CAP_LOGITS) * net.eval_per_logit) as i32
 }
 
 #[cfg(test)]
