@@ -35,8 +35,10 @@ def outputs(path, a, cells, w, h, chunk=20000):
             for pv in (0, 1):
                 p = torch.full((len(idx),), pv, dtype=torch.long)
                 x, sc = T.build(dense, p, f, 0, w, h, start["contact"] > 0, start["canon"], start["near"])
+                if start["no_hand"]:
+                    sc[:, 10] = 0.0
                 ev = f["e1" if pv else "e0"].double().clamp(-1e6, 1e6)
-                out[pv, s: s + len(idx)] = ev + net(x, sc).double() / start["a_eval"]
+                out[pv, s: s + len(idx)] = (0 if start["no_hand"] else ev) + net(x, sc).double() / start["a_eval"]
     return out
 
 

@@ -410,7 +410,7 @@ def read_net(path):
     if magic == MAGIC2:
         nb, flags = struct.unpack_from("<HH", raw, at)
         at += 4
-    assert magic in (MAGIC, MAGIC2) and groups == GROUPS and scalars == N_SCALARS and h2 == H2 and not flags & ~0x0FFE, f"{path}: uses an option that was removed"
+    assert magic in (MAGIC, MAGIC2) and groups == GROUPS and scalars == N_SCALARS and h2 == H2 and not flags & ~0x1FFE, f"{path}: uses an option that was removed"
     canon = (2 if flags & 0x0080 else 1) if flags & 0x0800 else 0
     contact, near = (flags & 0x007F) >> 1, (flags >> 8) & 7
     edges = list(struct.unpack_from(f"<{nb // (2 if contact else 1) - 1}H", raw, at))
@@ -423,7 +423,8 @@ def read_net(path):
         at += 4 * count
         return out.copy()
 
-    net = {"canon": canon, "board": (w, h), "h1": h1, "contact": contact, "near": near, "edges": edges, "a_eval": 1.0 / per_logit}
+    net = {"canon": canon, "board": (w, h), "h1": h1, "contact": contact, "near": near, "edges": edges, "a_eval": 1.0 / per_logit,
+           "no_hand": bool(flags & 0x1000)}
     net["l1.bias"] = take(h1)
     net["ls.weight"] = take(N_SCALARS, h1).T
     net["l1.weight"] = take(N_PLANES * w * h + near_inputs(near), h1).T
@@ -485,6 +486,7 @@ def main():
     ap.add_argument("--val-every", type=int, default=25, help="every this many games, one goes to validation")
     ap.add_argument("--init", default="", help="start from the weights of an earlier net instead of from nothing: a tag (nn/weights/<tag>/nn_<board>.bin) or a file name, where {board} stands for the board. Its hidden size, buckets and eval scale are used. Give a lower --lr and fewer --epochs with it")
     ap.add_argument("--no-fast", action="store_true", help="build dense inputs in torch instead of using fastcells.c (same mathematics, several times slower)")
+    ap.add_argument("--no-hand", action="store_true", help="the net is the whole eval: it is not added to the hand eval and does not get it as an input (the territory and food-turn inputs stay)")
     ap.add_argument("--seed", type=int, default=1)
     a_ = ap.parse_args()
     torch.manual_seed(a_.seed)
@@ -528,6 +530,8 @@ def main():
             x, sc = build_sparse(fast, idx, p, f, flip, w, h, a_.contact > 0, a_.canon)
         else:
             x, sc = build(unpack_cells(cells[idx_t], f["len0"], f["len1"]), p, f, flip, w, h, a_.contact > 0, a_.canon, a_.near)
+        if a_.no_hand:
+            sc[:, 10] = 0.0                 # the hand eval among the dense numbers; nn.rs does the same
         p0 = p == 0
         sign = torch.where(p0, 1.0, -1.0)
         z = (f["res"].float() * sign + 1.0) / 2.0
@@ -557,6 +561,7 @@ def main():
         start = read_net(name.replace("{board}", a_.board))
         assert start["board"] == (w, h), "--init: that net is for another board"
         a_.hidden, a_.contact = start["h1"], start["contact"]
+        assert start["no_hand"] == a_.no_hand, "--init: a net trained with --no-hand needs it here, and one trained without must not have it"
         assert start["canon"] == a_.canon, "--init: a net trained with --canon needs --canon here, and one trained without needs --no-canon"
         assert start["near"] in (0, a_.near), f"--init: that net was trained with --near {start['near']}"
         if start["near"] != a_.near:
@@ -591,7 +596,7 @@ def main():
                     p = torch.full((len(idx),), pv, device=dev, dtype=torch.long)
                     x, sc, z, ev, sd, te, left = batch(idx, p, 0)
                     base = a_eval * ev.clamp(-1e6, 1e6)
-                    out = {"net": base + model(x, sc), "hand eval": base, "search score": a_search * sd.clamp(-1e6, 1e6),
+                    out = {"net": model(x, sc) if a_.no_hand else base + model(x, sc), "hand eval": base, "search score": a_search * sd.clamp(-1e6, 1e6),
                            "teacher": a_teach * te.clamp(-1e6, 1e6)}
                     for key, lg in out.items():
                         rows[key].append(bce(lg, z, reduction="none"))
@@ -611,7 +616,7 @@ def main():
 
     teach_scale = a_teach if a_.label_temp == 1.0 else a_teach * a_.label_temp
     print(f"targets: teacher logit per eval unit {a_teach:.3g} x label temperature {a_.label_temp}")
-    report(validate(net), "validation before training" + (" (the net given by --init)" if start else " (the net adds 0, so `net` = hand eval)"))
+    report(validate(net), "validation before training" + (" (the net given by --init)" if start else " (the net outputs 0)" if a_.no_hand else " (the net adds 0, so `net` = hand eval)"))
     best, best_state = 1e9, None
     t_run = time.time()
     side = np.random.default_rng(a_.seed + 999).integers(0, 2, len(a), dtype=np.int8) if a_.one_side else None
@@ -630,7 +635,7 @@ def main():
             teach = torch.sigmoid(teach_scale * te.clamp(-1e6, 1e6))
             lam = a_.lam * (1.0 - leaf_t[torch.as_tensor(idx, device=dev)].float())      # a tree sample has no result of its own: the teacher alone
             target = lam * z + (1 - lam) * teach
-            logit = a_eval * ev.clamp(-1e6, 1e6) + net(x, sc)
+            logit = net(x, sc) if a_.no_hand else a_eval * ev.clamp(-1e6, 1e6) + net(x, sc)
             loss = bce(logit, target)
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -675,11 +680,11 @@ def export(net, args, w, h, a_eval, originals, va_idx, dev, batch, w1_scale, dat
     path = f"{args.out}/nn_{w}x{h}.bin"
     nb, h1 = net.nb, args.hidden
     with open(path, "wb") as f:
-        new = nb > 1 or args.canon or args.near > 0
+        new = nb > 1 or args.canon or args.near > 0 or args.no_hand
         f.write(struct.pack("<4sHHHHHHf", MAGIC2 if new else MAGIC, w, h, h1, H2, GROUPS, N_SCALARS, 1.0 / a_eval))
         if new:
-            # flags: bits 1-6 the contact distance, bit 7 --canon-diag, bits 8-10 --near, bit 11 --canon
-            flags = 2 * net.contact + (args.near << 8) + (0x0800 if args.canon else 0) + (0x0080 if args.canon == 2 else 0)
+            # flags: bits 1-6 the contact distance, bit 7 --canon-diag, bits 8-10 --near, bit 11 --canon, bit 12 --no-hand
+            flags = 2 * net.contact + (args.near << 8) + (0x0800 if args.canon else 0) + (0x0080 if args.canon == 2 else 0) + (0x1000 if args.no_hand else 0)
             f.write(struct.pack("<HH", nb, flags))
             f.write(struct.pack(f"<{net.edges.numel()}H", *[int(e) for e in net.edges.tolist()]))
         f.write(sd["l1.bias"].tobytes())

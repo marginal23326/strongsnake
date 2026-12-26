@@ -35,6 +35,8 @@ use crate::{bitboard::BitBoard, config::AiConfig, grid::Grid, model::AgentState,
 /// The correction is never more than this many logits, whatever the scale of the hand eval. train.py has no limit, so this only guards against
 /// wild outputs. (A limit of 100 territory cells, about 0.65 logits on 11x11, cost 15 Elo there.)
 const NN_CAP_LOGITS: f32 = 2.0;
+/// The same for a net that is the whole eval (train.py --no-hand): its output stands in for the hand eval, so it must reach near-certainty.
+const PURE_CAP_LOGITS: f32 = 12.0;
 
 /// The eat reward on a board with a net, in percent of the engine's: the net already values length, and the search adds the reward on top.
 /// Benched with `t11fresh`: the best values differ a lot between the boards (+24 Elo on 11x11, +10 on 9x9 over 100 percent).
@@ -139,6 +141,8 @@ struct Net {
     w2: Aligned<f32>,
     w3: Vec<f32>,
     b3: Vec<f32>,
+    /// The output is the whole eval, not a correction on the hand eval, which the net then does not get as an input either.
+    pure: bool,
 }
 
 fn parse(bytes: &[u8]) -> Net {
@@ -147,7 +151,7 @@ fn parse(bytes: &[u8]) -> Net {
     let u16_at = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]) as usize;
     let (w, h, h1, h2, groups, scalars) = (u16_at(4), u16_at(6), u16_at(8), u16_at(10), u16_at(12), u16_at(14));
     let flags = if new { u16_at(22) } else { 0 };
-    assert!(groups == 15 && scalars == N_SCALARS && flags & !0x0FFE == 0, "net file uses an option that was removed");
+    assert!(groups == 15 && scalars == N_SCALARS && flags & !0x1FFE == 0, "net file uses an option that was removed");
     assert!(h1 % 8 == 0 && h1 <= MAX_H1 && h2 % 8 == 0 && h2 <= MAX_H2, "net file does not fit this engine");
     let eval_per_logit = f32::from_le_bytes(bytes[16..20].try_into().unwrap());
     let (mut nb, mut contact, mut edges, mut at) = (1, 0, vec![], 20);
@@ -161,6 +165,7 @@ fn parse(bytes: &[u8]) -> Net {
     let near = (flags >> 8) & 7;
     let canon = flags & 0x0800 != 0;
     let diag = canon && flags & 0x0080 != 0;
+    let pure = flags & 0x1000 != 0;
     assert!(near <= 5 && nb >= 1 && nb <= MAX_NB && (!diag || w == h), "net file does not fit this engine");
     let side_len = 2 * near + 1;
     let board_inputs = N_PLANES * w * h;
@@ -192,7 +197,7 @@ fn parse(bytes: &[u8]) -> Net {
     let w3 = take(nb * h2);
     let b3 = take(nb);
     assert_eq!(at, bytes.len(), "net file has the wrong size");
-    Net { w: w as i32, h: h as i32, h1, h2, edges, contact, eval_per_logit, b1, scalar_w, mirror_rows, diag, near, near_base: board_inputs, wall_base, window: window_table(w, h, near, copies), w1: Aligned::new(tables), w1_scale, tile_base, tile_groups, b2, w2: Aligned::new(w2), w3, b3 }
+    Net { w: w as i32, h: h as i32, pure, h1, h2, edges, contact, eval_per_logit, b1, scalar_w, mirror_rows, diag, near, near_base: board_inputs, wall_base, window: window_table(w, h, near, copies), w1: Aligned::new(tables), w1_scale, tile_base, tile_groups, b2, w2: Aligned::new(w2), w3, b3 }
 }
 
 /// Where the square (x, y) is on the board mirrored by `mirror` (bit 0 left-right, bit 1 up-down, bit 2 then across the diagonal, which only
@@ -537,7 +542,7 @@ impl Net {
             (my_t - en_t) / n as f32,
             never(v.my_food_turn),
             never(v.en_food_turn),
-            (hand as f32 / UNIT_SCALE).clamp(-6.0, 6.0) / 6.0,
+            if self.pure { 0.0 } else { (hand as f32 / UNIT_SCALE).clamp(-6.0, 6.0) / 6.0 },
             grid.food.count_ones() as f32 / 10.0,
         ];
         // Per unit: the bias, then the dense numbers in order, then the sparse part (the same sequence of operations as always), a block of units at a time.
@@ -674,6 +679,10 @@ pub fn delta<const W: usize, const N: usize>(
         return 0;
     };
     let logit = net.forward(grid, me, enemy, v, mine, theirs, hand);
+    if net.pure {
+        // The caller adds this to the hand eval.
+        return (logit.clamp(-PURE_CAP_LOGITS, PURE_CAP_LOGITS) * net.eval_per_logit) as i32 - hand;
+    }
     (logit.clamp(-NN_CAP_LOGITS, NN_CAP_LOGITS) * net.eval_per_logit) as i32
 }
 
