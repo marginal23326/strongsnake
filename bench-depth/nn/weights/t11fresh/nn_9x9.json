@@ -1,1 +1,1 @@
-{"board": "9x9", "canon": 2, "near": 3, "buckets": 8, "contact": 2, "hidden": 64, "eval_per_logit": 371010.92629872734, "test_positions": 64}
+{"board": "9x9", "canon": 2, "near": 3, "buckets": 8, "contact": 2, "hidden": 64, "eval_per_logit": 371010.92629872734, "test_positions": 64, "data": {"positions": 58400000, "read": 76900000, "epochs": 6}}

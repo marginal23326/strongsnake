@@ -169,6 +169,31 @@ jobs:
           pattern: results${{ env.SUF }}-*
           path: bench-depth/all
           merge-multiple: true
+      # Only for the data-size table (a trial net is not in the repo), so a failure here must not cost the summary.
+      - name: Fetch trial nets (made earlier in this run)
+        if: ${{ inputs.weights_tag != '' && inputs.weights_run == '' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: weights-${{ inputs.weights_tag }}-*
+          path: trial_nets
+          merge-multiple: true
+      - name: Fetch trial nets (made by an earlier run)
+        if: ${{ inputs.weights_tag != '' && inputs.weights_run != '' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: weights-${{ inputs.weights_tag }}-*
+          path: trial_nets
+          merge-multiple: true
+          run-id: ${{ inputs.weights_run }}
+          github-token: ${{ github.token }}
+      - name: Place trial nets
+        if: ${{ inputs.weights_tag != '' }}
+        continue-on-error: true
+        run: |
+          mkdir -p "bench-depth/nn/weights/${{ inputs.weights_tag }}"
+          cp trial_nets/nn_* "bench-depth/nn/weights/${{ inputs.weights_tag }}/"
       - name: Summarize
         shell: bash   # pipefail: a failure in front of `tee` must fail the step
         env:

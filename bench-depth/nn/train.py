@@ -155,7 +155,7 @@ def data_name(path, root):
     return rel.split(os.sep)[0] if os.sep in rel else "."
 
 
-def load(paths, w, h, val_every, tree_keep=1.0, seed=1, subsample=1.0, max_pos=0, root=""):
+def load(paths, w, h, val_every, tree_keep=1.0, seed=1, subsample=1.0, max_pos=0, root="", counts=None):
     """All the positions of the files (kept as `mem_dtype`: the cells packed), the number of the game each belongs to, and the records as they are
     in the files of the validation positions only (the test file needs those; in the order of the positions). A game's own records come first
     (the turn goes up), then its tree samples (flag bit 1; see datagen.rs), which belong to the same game.
@@ -164,6 +164,7 @@ def load(paths, w, h, val_every, tree_keep=1.0, seed=1, subsample=1.0, max_pos=0
     With `subsample` < 1, each game (its records and its tree samples together) is kept with that probability, before anything else is thinned.
     With `tree_keep` < 1, each tree sample is kept with that probability (the draws come from one stream over the positions in file order).
     With `max_pos`, only the first that many positions are used (score.py).
+    `counts`, if given, gets for every data folder [positions read, duplicates among them, positions kept].
     The files are thinned and packed one by one, so that the whole data never exists twice in memory."""
     n = w * h
     dt = rec_dtype(n)
@@ -183,11 +184,11 @@ def load(paths, w, h, val_every, tree_keep=1.0, seed=1, subsample=1.0, max_pos=0
     parts, game, originals, base = [], [], [], 0
     total = 0
     seen = Seen(n)
-    counts = {}                                             # data folder -> [positions, duplicates]
+    counts = {} if counts is None else counts               # data folder -> [positions, duplicates, kept]
     for path in paths:
         a, gid, base = read_records(path, dt, base)
         mask = seen.new(a)
-        c = counts.setdefault(data_name(path, root), [0, 0])
+        c = counts.setdefault(data_name(path, root), [0, 0, 0])
         c[0] += len(a)
         c[1] += len(a) - int(mask.sum())
         if not mask.all():
@@ -196,6 +197,7 @@ def load(paths, w, h, val_every, tree_keep=1.0, seed=1, subsample=1.0, max_pos=0
         if tree_keep < 1.0:
             keep = ((a["flags"] & 2) == 0) | (rng.random(len(a)) < tree_keep)
             a, gid = a[keep], gid[keep]
+        c[2] += len(a)
         originals.append(a[(gid % val_every == 0) & ((a["flags"] & 2) == 0)])     # a copy, so that the file's own bytes can go
         parts.append(pack_cells(a, mdt))
         game.append(gid)
@@ -489,9 +491,11 @@ def main():
     if not paths:
         sys.exit(f"no pos_{a_.board}_*.bin(.gz) files under {a_.data}")
     t0 = time.time()
-    a, game, originals = load(paths, w, h, a_.val_every, a_.tree_keep, a_.seed, a_.subsample, root=a_.data)
+    counts = {}
+    a, game, originals = load(paths, w, h, a_.val_every, a_.tree_keep, a_.seed, a_.subsample, root=a_.data, counts=counts)
     leaf = (a["flags"] & 2) != 0
-    print(f"{len(a)} positions from {len(paths)} files, {len(np.unique(game))} games, loaded in {time.time() - t0:.0f} s; device {dev}")
+    games = len(np.unique(game))
+    print(f"{len(a)} positions from {len(paths)} files, {games} games, loaded in {time.time() - t0:.0f} s; device {dev}")
     print("memory after loading: %d MB, peak %d MB" % rss_mb(), flush=True)
     if leaf.any():
         print(f"{int(leaf.sum())} of the positions are tree samples: labelled by the teacher alone, never used for validation")
@@ -653,10 +657,14 @@ def main():
           f"measured on real positions it is about a tenth of that)")
 
     os.makedirs(a_.out, exist_ok=True)
-    export(net, a_, w, h, a_eval, originals, va_idx, dev, batch, scale)
+    # How much went into this net; the bench summary prints it (run.py), so that nets are not compared without knowing it.
+    data = {"positions": len(a), "read": sum(c[0] for c in counts.values()), "games": games, "tree_samples": int(leaf.sum()),
+            "epochs": a_.epochs, "steps": a_.epochs * steps_per_epoch, "batch": a_.batch, "peak_mb": rss_mb()[1],
+            "runs": {folder: c[2] for folder, c in counts.items()}}
+    export(net, a_, w, h, a_eval, originals, va_idx, dev, batch, scale, data)
 
 
-def export(net, args, w, h, a_eval, originals, va_idx, dev, batch, w1_scale):
+def export(net, args, w, h, a_eval, originals, va_idx, dev, batch, w1_scale, data):
     sd = {k: v.detach().cpu().double().numpy().astype("<f4") for k, v in net.state_dict().items()}
     path = f"{args.out}/nn_{w}x{h}.bin"
     nb, h1 = net.nb, args.hidden
@@ -704,7 +712,8 @@ def export(net, args, w, h, a_eval, originals, va_idx, dev, batch, w1_scale):
                 f.write(struct.pack("<Bf", pv, float(out[pv][i])))
                 f.write(originals[rec: rec + 1].tobytes())
     json.dump({"board": f"{w}x{h}", "canon": args.canon, "near": args.near, "buckets": nb, "contact": net.contact, "hidden": args.hidden,
-               "eval_per_logit": 1.0 / a_eval, "test_positions": int(len(pick))}, open(f"{args.out}/nn_{w}x{h}.json", "w"))
+               "eval_per_logit": 1.0 / a_eval, "test_positions": int(len(pick)),
+               "data": data}, open(f"{args.out}/nn_{w}x{h}.json", "w"))
 
 if __name__ == "__main__":
     main()

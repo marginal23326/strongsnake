@@ -7,7 +7,7 @@
 
 `play` runs several harness processes, each on its own seeds and board, until the time is up. Every seed is played twice with the sides
 swapped, so a result is a whole pair. A is `cand`, B is `base`."""
-import argparse, glob, math, os, subprocess, sys
+import argparse, glob, json, math, os, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = f"{HERE}/harness/target/release/harness"
@@ -117,6 +117,47 @@ DEATHS = [f"{who} {c}" for who in "AB" for c in "WSBH"] + ["both died"]
 CAUSES = {"W": "wall", "S": "starved", "B": "body", "H": "head-on"}
 
 
+def short(n):
+    return f"{n / 1e6:.1f}M" if n >= 1e5 else f"{n:,}"
+
+
+def data_cells(d):
+    """The table cells of one net: positions used, tree samples, games, epochs / steps, peak memory."""
+    if not d:
+        return ["not recorded", "", "", "", ""]
+    used = short(d["positions"])
+    if d["read"] > d["positions"]:
+        used += f" (of {short(d['read'])} read)"
+    # a json filled in by hand from a training log may lack some
+    return [used, short(d["tree_samples"]) if "tree_samples" in d else "", short(d["games"]) if "games" in d else "",
+            f"{d['epochs']} / {d['steps']:,}" if "steps" in d else "", f"{d['peak_mb'] / 1000:.1f} GB" if d.get("peak_mb") else ""]
+
+
+def print_data(sides, boards):
+    """How much data the nets of both sides were trained on, from the nn_<board>.json that train.py writes next to each net."""
+    rows, runs = [], []
+    for side, variant in sides:
+        for tag in (part[3:] for part in variant.split("+") if part.startswith("nn@")):
+            for board in sorted(boards):
+                path = f"{HERE}/nn/weights/{tag}/nn_{board}.json"
+                if not os.path.exists(path):
+                    rows.append([f"{side}: {tag}", board, "no net for this board, hand eval alone", "", "", "", ""])
+                    continue
+                with open(path) as f:
+                    d = json.load(f).get("data")
+                rows.append([f"{side}: {tag}", board] + data_cells(d))
+                if d and "runs" in d:
+                    runs.append(f"- {tag} {board}: " + ", ".join(f"{run} {short(n)}" for run, n in d["runs"].items()))
+    if not rows:
+        return
+    print("\n#### What the nets were trained on\n")
+    print("| net | board | positions used | of them tree samples | games | epochs / steps | peak memory |\n|---|---|---|---:|---:|---:|---:|")
+    for row in rows:
+        print("| " + " | ".join(row) + " |")
+    if runs:
+        print("\nPositions used from each data run (nn-data run id):\n\n" + "\n".join(runs))
+
+
 def summarize(a):
     boards, pooled, setups = {}, Tally(), set()
     files = sorted(glob.glob(f"{a.dir}/**/w*.txt", recursive=True))
@@ -144,6 +185,7 @@ def summarize(a):
     print(pooled.elo_row("**all boards**"))
     for board in sorted(boards):
         print(boards[board].elo_row(board))
+    print_data((("A", a.cand), ("B", a.base)), boards)
     odd = sum(1 for x in pooled.pair_scores if x != 0.5)
     check = " (must be 0 for two identical builds)" if threads == [1, 1] else ""      # searches with threads are not deterministic
     print(f"\nPairs not split 1-1: {odd} of {len(pooled.pair_scores)}{check}.\n")
