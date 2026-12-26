@@ -83,8 +83,10 @@ Net training, Elo against `t5it2all` at depth 4 (all / 11x11 / 16x9), 2026-12; a
   `--canon-diag` +3 (not shown), `--lr 2e-3` -16, `--label score --one-side` -8.
 - `t10all` (`--canon-diag --near 3`, 12 epochs, the data of `std`): +72 at equal depth. Adopted.
   Experiments stay at 6 epochs (half the time); 12 is for the final training.
-- Data from a stronger engine is worth a lot: one new 11x11 run added to the old data gave +30. Teacher 3 did as well as teacher 4, both
-  better than 6. Labels without the eat reward: +9 on 16x9 once, no difference on 11x11.
+- One new 11x11 run from a stronger engine, added to the old data, gave +30. That run alone was several times all of the old 11x11 data
+  (and so several times the training steps), so how much came from the stronger engine is not known. Compare data at equal amounts
+  (`--subsample`); the bench summary lists the amounts.
+- Teacher 3 did as well as teacher 4, both better than 6. Labels without the eat reward: +9 on 16x9 once, no difference on 11x11.
 - The hand eval a net was trained on must be the one it runs with: other eval weights under `t6canon` lost 119.
 - The best values of `--lr`, `--lam`, `--label-temp`, `--buckets`, `--contact`, `--tree-keep` are noted in `train.py --help`.
 - Depth-3 self-play added to the data: 16x9 +21, 11x11 -11.
