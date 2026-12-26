@@ -155,13 +155,14 @@ def data_name(path, root):
     return rel.split(os.sep)[0] if os.sep in rel else "."
 
 
-def load(paths, w, h, val_every, tree_keep=1.0, seed=1, subsample=1.0, max_pos=0, root="", counts=None):
+def load(paths, w, h, val_every, tree_keep=1.0, seed=1, subsample=1.0, max_pos=0, root="", counts=None, thin=1.0):
     """All the positions of the files (kept as `mem_dtype`: the cells packed), the number of the game each belongs to, and the records as they are
     in the files of the validation positions only (the test file needs those; in the order of the positions). A game's own records come first
     (the turn goes up), then its tree samples (flag bit 1; see datagen.rs), which belong to the same game.
     A position that an earlier file (or this one) already holds is dropped: the same seed gives the same game, so data runs of the same engine and
     depth can repeat each other.
     With `subsample` < 1, each game (its records and its tree samples together) is kept with that probability, before anything else is thinned.
+    With `thin` < 1, each position is kept with that probability, on its own: as much data as `subsample` of the same value, but from all games.
     With `tree_keep` < 1, each tree sample is kept with that probability (the draws come from one stream over the positions in file order).
     With `max_pos`, only the first that many positions are used (score.py).
     `counts`, if given, gets for every data folder [positions read, duplicates among them, positions kept].
@@ -171,6 +172,7 @@ def load(paths, w, h, val_every, tree_keep=1.0, seed=1, subsample=1.0, max_pos=0
     assert dt.itemsize == HEADER + 2 * n
     rng = np.random.default_rng(seed + 12345)
     rng_games = np.random.default_rng(seed + 54321)
+    rng_thin = np.random.default_rng(seed + 24680)
     return_freed_memory_to_os()
 
     def pick_games(a, gid):
@@ -194,6 +196,9 @@ def load(paths, w, h, val_every, tree_keep=1.0, seed=1, subsample=1.0, max_pos=0
         if not mask.all():
             a, gid = a[mask], gid[mask]
         a, gid = pick_games(a, gid)
+        if thin < 1.0:
+            keep = rng_thin.random(len(a)) < thin
+            a, gid = a[keep], gid[keep]
         if tree_keep < 1.0:
             keep = ((a["flags"] & 2) == 0) | (rng.random(len(a)) < tree_keep)
             a, gid = a[keep], gid[keep]
@@ -472,6 +477,7 @@ def main():
     ap.add_argument("--label-temp", type=float, default=0.5,
                     help="multiplies the logit scale of the teacher's score before it becomes a target: above 1 the teacher's labels are sharper (closer to 0 or 1), below 1 softer (0.5 won: 1.5 lost 41 Elo, 0.8 won 20, 0.65 won 27, 0.4 won 26, 0.3 won 5)")
     ap.add_argument("--subsample", type=float, default=1.0, help="keep this fraction of the games, chosen at random from all the files (1 = all). Memory is about 0.2 KB per position (a 16 GB runner holds about 70 million) and the time is in proportion to the positions")
+    ap.add_argument("--thin", type=float, default=1.0, help="a measurement for data efficiency: keep this share of the positions, picked one by one (--subsample picks whole games)")
     ap.add_argument("--tree-keep", type=float, default=0.5,
                     help="use only this random share of the tree samples (0.1 = a tenth): they are a share of the data that changes how the net is spent, so it has to be tuned (0.5 won; 0.25 and 1.0 about equal; no effect on data without tree samples)")
     ap.add_argument("--one-side", action="store_true", help="a measurement for data efficiency: use the label of only one snake of each position (a fixed one, at random), at the same number of training steps")
@@ -492,7 +498,7 @@ def main():
         sys.exit(f"no pos_{a_.board}_*.bin(.gz) files under {a_.data}")
     t0 = time.time()
     counts = {}
-    a, game, originals = load(paths, w, h, a_.val_every, a_.tree_keep, a_.seed, a_.subsample, root=a_.data, counts=counts)
+    a, game, originals = load(paths, w, h, a_.val_every, a_.tree_keep, a_.seed, a_.subsample, root=a_.data, counts=counts, thin=a_.thin)
     leaf = (a["flags"] & 2) != 0
     games = len(np.unique(game))
     print(f"{len(a)} positions from {len(paths)} files, {games} games, loaded in {time.time() - t0:.0f} s; device {dev}")
