@@ -92,6 +92,8 @@ Net training, Elo against `t5it2all` at depth 4 (all / 11x11 / 16x9), 2026-12; a
 - The eat reward is added by the search on top of the net, so it has to be chosen with the net on, per board. With `t11fresh`: 11x11 did
   best near 35 percent of the engine's (+24), 9x9 near 160 percent (+10); `nn.rs` sets these (`const_EAT_PERCENT_11X11_<p>`). Hand eval
   weights tuned without a net (eat reward 7 times larger) lost over 100 Elo on 11x11 under a net trained on them, mostly through this.
+- With `t11fresh`'s data (6 epochs): `--no-hand`, the net as the whole eval, +12 on 11x11 and +5 on 9x9; its eat reward is not tuned
+  yet. 3 epochs instead of 6: -2 and -5.
 - The hand eval a net was trained on must be the one it runs with: other eval weights under `t6canon` lost 119.
 - The best values of `--lr`, `--lam`, `--label-temp`, `--buckets`, `--contact`, `--tree-keep` are noted in `train.py --help`.
 - Depth-3 self-play added to the data: 16x9 +21, 11x11 -11.

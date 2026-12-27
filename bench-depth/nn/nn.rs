@@ -16,10 +16,10 @@
 //! `CAND=nn@<tag> python3 prepare.py`) times the net alone and prints a hash of its output bits.
 //!
 //! File layout (little endian): magic `SNN1`, u16 w, h, hidden1, hidden2, groups (15), scalars (12), f32 eval_per_logit; then f32 arrays
-//! b1[h1], scalar_w[12][h1], w1[feature][h1], b2[nb][h2], w2[nb][h1][h2], w3[nb][h2], b3[nb]. `SNN1` has one bucket (nb = 1).
+//! b1[h1], scalar_w[12][h1], w1[feature][h1], b2[nb][h2], w2[nb][h1][h2], w3[nb][h2], b3[nb]. `SNN1` has one bucket (nb = 1). With `--square`, w2 is [nb][2 h1][h2] and w3 [nb][2 h2].
 //! `SNN2` has, between the header and the arrays, u16 nb, u16 flags and the u16 phase edges (nb / m - 1 of them, m = 2 with a contact
 //! distance, else 1). Flags: bits 1-6 the contact distance (0 = none), bit 7 `--canon-diag`, bits 8-10 the radius R of `--near`, bit 11
-//! `--canon`. The other bits belonged to removed options and must be 0.
+//! `--canon`, bit 12 `--no-hand`, bit 13 `--square`. The other bits belonged to removed options and must be 0.
 //!
 //! Buckets: each has its own two upper layers. A position's bucket is the number of edges its total snake length is at or above; with a
 //! contact distance, twice that, plus one when the heads are at most that many steps apart.
@@ -143,6 +143,8 @@ struct Net {
     b3: Vec<f32>,
     /// The output is the whole eval, not a correction on the hand eval, which the net then does not get as an input either.
     pure: bool,
+    /// `--square`: the upper layers get every clipped number and its square, so `w2` has `2 * h1` inputs and `w3` `2 * h2`.
+    square: bool,
 }
 
 fn parse(bytes: &[u8]) -> Net {
@@ -151,7 +153,7 @@ fn parse(bytes: &[u8]) -> Net {
     let u16_at = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]) as usize;
     let (w, h, h1, h2, groups, scalars) = (u16_at(4), u16_at(6), u16_at(8), u16_at(10), u16_at(12), u16_at(14));
     let flags = if new { u16_at(22) } else { 0 };
-    assert!(groups == 15 && scalars == N_SCALARS && flags & !0x1FFE == 0, "net file uses an option that was removed");
+    assert!(groups == 15 && scalars == N_SCALARS && flags & !0x3FFE == 0, "net file uses an option that was removed");
     assert!(h1 % 8 == 0 && h1 <= MAX_H1 && h2 % 8 == 0 && h2 <= MAX_H2, "net file does not fit this engine");
     let eval_per_logit = f32::from_le_bytes(bytes[16..20].try_into().unwrap());
     let (mut nb, mut contact, mut edges, mut at) = (1, 0, vec![], 20);
@@ -166,6 +168,8 @@ fn parse(bytes: &[u8]) -> Net {
     let canon = flags & 0x0800 != 0;
     let diag = canon && flags & 0x0080 != 0;
     let pure = flags & 0x1000 != 0;
+    let square = flags & 0x2000 != 0;
+    let wide = if square { 2 } else { 1 };
     assert!(near <= 5 && nb >= 1 && nb <= MAX_NB && (!diag || w == h), "net file does not fit this engine");
     let side_len = 2 * near + 1;
     let board_inputs = N_PLANES * w * h;
@@ -193,11 +197,11 @@ fn parse(bytes: &[u8]) -> Net {
     }
     let mirror_rows = if canon { tables.len() / (copies * h1) } else { 0 };
     let b2 = take(nb * h2);
-    let w2 = take(nb * h2 * h1);
-    let w3 = take(nb * h2);
+    let w2 = take(nb * h2 * wide * h1);
+    let w3 = take(nb * wide * h2);
     let b3 = take(nb);
     assert_eq!(at, bytes.len(), "net file has the wrong size");
-    Net { w: w as i32, h: h as i32, pure, h1, h2, edges, contact, eval_per_logit, b1, scalar_w, mirror_rows, diag, near, near_base: board_inputs, wall_base, window: window_table(w, h, near, copies), w1: Aligned::new(tables), w1_scale, tile_base, tile_groups, b2, w2: Aligned::new(w2), w3, b3 }
+    Net { w: w as i32, h: h as i32, pure, square, h1, h2, edges, contact, eval_per_logit, b1, scalar_w, mirror_rows, diag, near, near_base: board_inputs, wall_base, window: window_table(w, h, near, copies), w1: Aligned::new(tables), w1_scale, tile_base, tile_groups, b2, w2: Aligned::new(w2), w3, b3 }
 }
 
 /// Where the square (x, y) is on the board mirrored by `mirror` (bit 0 left-right, bit 1 up-down, bit 2 then across the diagonal, which only
@@ -532,12 +536,14 @@ impl Net {
         }
         let h2 = self.h2;
         let (b1, scalar_w) = (&self.b1[..h1], &self.scalar_w[..N_SCALARS * h1]);
-        let w2 = &self.w2[bk * h1 * h2..(bk + 1) * h1 * h2];
-        let w3 = &self.w3[bk * h2..(bk + 1) * h2];
+        let wide = if self.square { 2 } else { 1 };
+        let w2 = &self.w2[bk * wide * h1 * h2..(bk + 1) * wide * h1 * h2];
+        let w3 = &self.w3[bk * wide * h2..(bk + 1) * wide * h2];
         let mut hidden = [MaybeUninit::<f32>::uninit(); MAX_H2];
         let hidden = start_with(&mut hidden, &self.b2[bk * h2..(bk + 1) * h2]);
-        let mut vals = [MaybeUninit::<f32>::uninit(); MAX_H1];
-        let mut live = [0u64; MAX_H1 / 64];
+        // The second half of both is for the squares of a --square net.
+        let mut vals = [MaybeUninit::<f32>::uninit(); 2 * MAX_H1];
+        let mut live = [0u64; 2 * MAX_H1 / 64];
         // SAFETY: AVX2 is there (see voronoi.rs); h1 and h2 are multiples of 8 (checked when the net was loaded) and every slice has the
         // length the offsets below stay inside.
         unsafe {
@@ -556,9 +562,14 @@ impl Net {
                 a = _mm256_min_ps(_mm256_max_ps(a, zero), one);
                 _mm256_storeu_ps(vals.add(c), a);
                 // Only the units that are not zero feed the next layer.
-                live[c / 64] |= (_mm256_movemask_ps(_mm256_cmp_ps::<_CMP_NEQ_OQ>(a, zero)) as u64) << (c % 64);
+                let nonzero = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_NEQ_OQ>(a, zero)) as u64;
+                live[c / 64] |= nonzero << (c % 64);
+                if self.square {
+                    _mm256_storeu_ps(vals.add(h1 + c), _mm256_mul_ps(a, a));
+                    live[(h1 + c) / 64] |= nonzero << ((h1 + c) % 64);
+                }
             }
-            let live = &live[..h1.div_ceil(64)];
+            let live = &live[..(wide * h1).div_ceil(64)];
             let mut c = 0;
             while c + 32 <= h2 {
                 dense_block::<4>(hidden.as_mut_ptr().add(c), w2.as_ptr().add(c), h2, vals, live);
@@ -575,8 +586,13 @@ impl Net {
                 _mm256_storeu_ps(last.as_mut_ptr().add(c), o);
             }
             let mut out = self.b3[bk];
-            for (o, w) in last.iter().zip(w3) {
+            for (o, w) in last[..h2].iter().zip(w3) {
                 out += w * o;
+            }
+            if self.square {
+                for (o, w) in last[..h2].iter().zip(&w3[h2..]) {
+                    out += w * o * o;
+                }
             }
             out
         }

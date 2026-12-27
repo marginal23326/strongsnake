@@ -20,7 +20,7 @@ def outputs(path, a, cells, w, h, chunk=20000):
     """The engine's evaluation in eval units, both points of view: (2, positions)."""
     start = T.read_net(path)
     assert start["board"] == (w, h), f"{path} is a net for {start['board']}"
-    net = T.Net(T.N_PLANES * w * h + T.near_inputs(start["near"]), start["h1"], start["edges"], start["contact"])
+    net = T.Net(T.N_PLANES * w * h + T.near_inputs(start["near"]), start["h1"], start["edges"], start["contact"], start["square"])
     with torch.no_grad():
         for key, value in start.items():
             if "." in key:

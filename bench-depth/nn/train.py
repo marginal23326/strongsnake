@@ -368,17 +368,19 @@ def build(cells, p, f, flip, w, h, with_dist=False, canon=0, near=0):
 class Net(nn.Module):
     """Sparse cells and dense numbers -> h1 clipped units (shared) -> H2 clipped units -> 1. With `edges` (the game phase: the total length of
     the two snakes, cut at these values) there is one set of the two upper layers per phase bucket, and the phase picks the set, as Stockfish's
-    layer stacks do by piece count."""
+    layer stacks do by piece count. With `square` (--square) the two upper layers get every clipped number and its square."""
 
-    def __init__(self, nin, h1, edges=(), contact=0):
+    def __init__(self, nin, h1, edges=(), contact=0, square=False):
         super().__init__()
         self.contact = contact
+        self.square = square
+        wide = 2 if square else 1
         self.nb = (len(edges) + 1) * (2 if contact else 1)
         self.register_buffer("edges", torch.tensor(list(edges), dtype=torch.float32))
         self.l1 = nn.Linear(nin, h1)
         self.ls = nn.Linear(N_SCALARS, h1, bias=False)
-        self.l2 = nn.Linear(h1, self.nb * H2)
-        self.l3 = nn.Linear(H2, self.nb)                    # weight[bucket][H2], bias[bucket]
+        self.l2 = nn.Linear(wide * h1, self.nb * H2)
+        self.l3 = nn.Linear(wide * H2, self.nb)                    # weight[bucket][H2], bias[bucket]
         nn.init.constant_(self.l1.bias, 0.5)
         nn.init.zeros_(self.l3.weight)
         nn.init.zeros_(self.l3.bias)
@@ -396,10 +398,15 @@ class Net(nn.Module):
         bk = self.bucket(sc)[:, None] if self.nb > 1 else None
         sc = sc[:, :N_SCALARS]
         first = x.fast.first_layer(self.l1.weight, self.l1.bias, x) if isinstance(x, fastcells.Sparse) else F.linear(x, self.l1.weight, self.l1.bias)
-        a2 = self.l2((first + self.ls(sc)).clamp(0, 1)).clamp(0, 1)
+        a1 = (first + self.ls(sc)).clamp(0, 1)
+        if self.square:
+            a1 = torch.cat([a1, a1 * a1], 1)
+        a2 = self.l2(a1).clamp(0, 1).view(-1, self.nb, H2)
+        if self.square:
+            a2 = torch.cat([a2, a2 * a2], 2)
         if self.nb == 1:
-            return self.l3(a2).squeeze(-1)
-        return ((a2.view(-1, self.nb, H2) * self.l3.weight).sum(2) + self.l3.bias).gather(1, bk).squeeze(1)
+            return self.l3(a2.squeeze(1)).squeeze(-1)
+        return ((a2 * self.l3.weight).sum(2) + self.l3.bias).gather(1, bk).squeeze(1)
 
 
 def read_net(path):
@@ -410,9 +417,10 @@ def read_net(path):
     if magic == MAGIC2:
         nb, flags = struct.unpack_from("<HH", raw, at)
         at += 4
-    assert magic in (MAGIC, MAGIC2) and groups == GROUPS and scalars == N_SCALARS and h2 == H2 and not flags & ~0x1FFE, f"{path}: uses an option that was removed"
+    assert magic in (MAGIC, MAGIC2) and groups == GROUPS and scalars == N_SCALARS and h2 == H2 and not flags & ~0x3FFE, f"{path}: uses an option that was removed"
     canon = (2 if flags & 0x0080 else 1) if flags & 0x0800 else 0
     contact, near = (flags & 0x007F) >> 1, (flags >> 8) & 7
+    wide = 2 if flags & 0x2000 else 1
     edges = list(struct.unpack_from(f"<{nb // (2 if contact else 1) - 1}H", raw, at))
     at += 2 * len(edges)
 
@@ -424,13 +432,13 @@ def read_net(path):
         return out.copy()
 
     net = {"canon": canon, "board": (w, h), "h1": h1, "contact": contact, "near": near, "edges": edges, "a_eval": 1.0 / per_logit,
-           "no_hand": bool(flags & 0x1000)}
+           "no_hand": bool(flags & 0x1000), "square": wide == 2}
     net["l1.bias"] = take(h1)
     net["ls.weight"] = take(N_SCALARS, h1).T
     net["l1.weight"] = take(N_PLANES * w * h + near_inputs(near), h1).T
     net["l2.bias"] = take(nb * H2)
-    net["l2.weight"] = take(nb, h1, H2).transpose(0, 2, 1).reshape(nb * H2, h1)
-    net["l3.weight"] = take(nb, H2)
+    net["l2.weight"] = take(nb, wide * h1, H2).transpose(0, 2, 1).reshape(nb * H2, wide * h1)
+    net["l3.weight"] = take(nb, wide * H2)
     net["l3.bias"] = take(nb)
     assert at == len(raw), f"{path}: unexpected size"
     return net
@@ -487,6 +495,7 @@ def main():
     ap.add_argument("--init", default="", help="start from the weights of an earlier net instead of from nothing: a tag (nn/weights/<tag>/nn_<board>.bin) or a file name, where {board} stands for the board. Its hidden size, buckets and eval scale are used. Give a lower --lr and fewer --epochs with it")
     ap.add_argument("--no-fast", action="store_true", help="build dense inputs in torch instead of using fastcells.c (same mathematics, several times slower)")
     ap.add_argument("--no-hand", action="store_true", help="the net is the whole eval: it is not added to the hand eval and does not get it as an input (the territory and food-turn inputs stay)")
+    ap.add_argument("--square", action="store_true", help="the two upper layers get the square of every clipped number beside the number itself (Stockfish's layers do); they cost a little more per evaluation")
     ap.add_argument("--seed", type=int, default=1)
     a_ = ap.parse_args()
     torch.manual_seed(a_.seed)
@@ -562,6 +571,7 @@ def main():
         assert start["board"] == (w, h), "--init: that net is for another board"
         a_.hidden, a_.contact = start["h1"], start["contact"]
         assert start["no_hand"] == a_.no_hand, "--init: a net trained with --no-hand needs it here, and one trained without must not have it"
+        assert start["square"] == a_.square, "--init: a net trained with --square needs it here, and one trained without must not have it"
         assert start["canon"] == a_.canon, "--init: a net trained with --canon needs --canon here, and one trained without needs --no-canon"
         assert start["near"] in (0, a_.near), f"--init: that net was trained with --near {start['near']}"
         if start["near"] != a_.near:
@@ -573,7 +583,7 @@ def main():
     assert (a_.buckets if a_.buckets > 1 else 1) * (2 if a_.contact else 1) <= 16, "the engine has room for 16 buckets"
     if a_.contact:
         print(f"--contact {a_.contact}: every bucket is split by heads at most {a_.contact} steps apart or not; {(len(edges) + 1) * 2} buckets")
-    net = Net(nin, a_.hidden, edges, a_.contact).to(dev)
+    net = Net(nin, a_.hidden, edges, a_.contact, a_.square).to(dev)
     if start:
         with torch.no_grad():
             for key, value in start.items():
@@ -662,7 +672,10 @@ def main():
         w1 = net.l1.weight.abs().cpu().double()
         bound = w1.topk(min(2 * n + near_inputs(a_.near) // NEAR_CLASSES, w1.shape[1]), dim=1).values.sum(1).max().clamp(min=1e-6)
         scale = min(32000.0 / float(bound), 4096.0)
-        g = (net.l2.weight.view(net.nb, H2, -1).abs() * net.l3.weight.abs()[:, :, None]).sum(1).cpu().double().max(0).values    # the worst bucket
+        w2, w3 = net.l2.weight.view(net.nb, H2, -1).abs(), net.l3.weight.abs()
+        if net.square:                  # a square's slope is at most 2
+            w2, w3 = w2[..., :a_.hidden] + 2 * w2[..., a_.hidden:], w3[:, :H2] + 2 * w3[:, H2:]
+        g = (w2 * w3[:, :, None]).sum(1).cpu().double().max(0).values    # the worst bucket
         noise = float(((g * math.sqrt(1 / 12) * math.sqrt(n) / scale) ** 2).sum().sqrt())
     print(f"engine rounding of the first layer: largest weight {float(w1.max()):.2f}, scale {scale:.0f}, worst-case output noise about {noise:.4f} logits (1 sigma; "
           f"measured on real positions it is about a tenth of that)")
@@ -680,19 +693,19 @@ def export(net, args, w, h, a_eval, originals, va_idx, dev, batch, w1_scale, dat
     path = f"{args.out}/nn_{w}x{h}.bin"
     nb, h1 = net.nb, args.hidden
     with open(path, "wb") as f:
-        new = nb > 1 or args.canon or args.near > 0 or args.no_hand
+        new = nb > 1 or args.canon or args.near > 0 or args.no_hand or args.square
         f.write(struct.pack("<4sHHHHHHf", MAGIC2 if new else MAGIC, w, h, h1, H2, GROUPS, N_SCALARS, 1.0 / a_eval))
         if new:
-            # flags: bits 1-6 the contact distance, bit 7 --canon-diag, bits 8-10 --near, bit 11 --canon, bit 12 --no-hand
-            flags = 2 * net.contact + (args.near << 8) + (0x0800 if args.canon else 0) + (0x0080 if args.canon == 2 else 0) + (0x1000 if args.no_hand else 0)
+            # flags: bits 1-6 the contact distance, bit 7 --canon-diag, bits 8-10 --near, bit 11 --canon, bit 12 --no-hand, bit 13 --square
+            flags = 2 * net.contact + (args.near << 8) + (0x0800 if args.canon else 0) + (0x0080 if args.canon == 2 else 0) + (0x1000 if args.no_hand else 0) + (0x2000 if args.square else 0)
             f.write(struct.pack("<HH", nb, flags))
             f.write(struct.pack(f"<{net.edges.numel()}H", *[int(e) for e in net.edges.tolist()]))
         f.write(sd["l1.bias"].tobytes())
         f.write(np.ascontiguousarray(sd["ls.weight"].T).tobytes())     # [scalar][h1]
         f.write(np.ascontiguousarray(sd["l1.weight"].T).tobytes())     # [feature][h1]
         f.write(sd["l2.bias"].tobytes())                                                                  # [bucket][H2]
-        f.write(np.ascontiguousarray(sd["l2.weight"].reshape(nb, H2, h1).transpose(0, 2, 1)).tobytes())  # [bucket][h1][H2]
-        f.write(sd["l3.weight"].reshape(-1).tobytes())                 # [bucket][H2]
+        f.write(np.ascontiguousarray(sd["l2.weight"].reshape(nb, H2, -1).transpose(0, 2, 1)).tobytes())  # [bucket][h1][H2], with --square [2 h1]
+        f.write(sd["l3.weight"].reshape(-1).tobytes())                 # [bucket][H2], with --square [2 H2]
         f.write(sd["l3.bias"].reshape(-1).tobytes())                   # [bucket]
     print(f"wrote {path} ({os.path.getsize(path) / 1e6:.2f} MB)")
 
