@@ -104,8 +104,19 @@ pub fn eval_voronoi<const W: usize, const N: usize>(grid: &mut Grid<W, N>, me: &
     result
 }
 
-fn evaluate_inner<const W: usize, const N: usize>(grid: &mut Grid<W, N>, me: &AgentState, enemy: &AgentState, cfg: &AiConfig) -> i32
-{
+/// The net's score on a board that has one (nn.rs), else the hand eval's.
+fn evaluate_inner<const W: usize, const N: usize>(grid: &mut Grid<W, N>, me: &AgentState, enemy: &AgentState, cfg: &AiConfig) -> i32 {
+    let alive = |s: &AgentState| s.health > 0 && !s.body.is_empty();
+    if alive(me) && alive(enemy) && let Some(net) = crate::nn::net_for(grid.width, grid.height) {
+        let (voronoi, mine, theirs) = eval_voronoi(grid, me, enemy);
+        return net.eval(grid, me, enemy, &voronoi, &mine, &theirs);
+    }
+    hand_eval(grid, me, enemy, cfg)
+}
+
+/// The hand-written eval: what boards without a net are judged by. The training data records it on every board (train.py takes the scale of
+/// a net's output from it).
+pub fn hand_eval<const W: usize, const N: usize>(grid: &mut Grid<W, N>, me: &AgentState, enemy: &AgentState, cfg: &AiConfig) -> i32 {
     let scores = &cfg.scores;
     if me.health <= 0 || me.body.is_empty() {
         return scores.loss;

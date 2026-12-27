@@ -1,8 +1,8 @@
-//! A learned correction to the static eval (train.py trains it; ../prepare.py puts this file into an engine copy as `src/nn.rs`).
+//! The engine's static eval on the boards that have a net (bench-depth/nn/train.py trains it).
 //!
-//! The net sees the position through sparse one-hot cell features and 12 dense numbers, and says by how much the hand-written eval is off in
-//! terms of win probability (a logit); `delta` turns that into eval units. One net per board size, baked into the binary (`WEIGHTS`); a
-//! board without a net gets 0, so the engine plays exactly as it did.
+//! The net sees the position through sparse one-hot cell features and 12 dense numbers and gives the logit of winning; times `eval_per_logit`
+//! that is the score in eval units. One net per board size, baked into the binary (`WEIGHTS`, the files of ../nets). A board without a net is
+//! judged by the hand-written eval (heuristics.rs `hand_eval`).
 //!
 //! The features are defined a second time in train.py (`build`, and fastcells.c): the three must stay in step. The test at the bottom feeds
 //! positions that train.py wrote, with the outputs it computed, through the code below and compares.
@@ -12,14 +12,14 @@
 //! overflow. The files stay in f32. The territory planes, which hold most of the active cells, are summed 4 cells per row through tiles built
 //! at load time (`with_tiles`); the sums are wrapping integer sums, so the order and grouping do not change them. The float parts keep their
 //! order of operations, so a change here should not change any output bit:
-//! `cargo test --release -p snake-ai-cand nn::tests::bench_forward -- --ignored --nocapture` (in bench-depth/cand after
-//! `CAND=nn@<tag> python3 prepare.py`) times the net alone and prints a hash of its output bits.
+//! `cargo test --release -p snake-ai nn::tests::bench_forward -- --ignored --nocapture` times the net alone and prints a hash of its output bits.
 //!
-//! File layout (little endian): magic `SNN1`, u16 w, h, hidden1, hidden2, groups (15), scalars (12), f32 eval_per_logit; then f32 arrays
-//! b1[h1], scalar_w[12][h1], w1[feature][h1], b2[nb][h2], w2[nb][h1][h2], w3[nb][h2], b3[nb]. `SNN1` has one bucket (nb = 1). With `--square`, w2 is [nb][2 h1][h2] and w3 [nb][2 h2].
-//! `SNN2` has, between the header and the arrays, u16 nb, u16 flags and the u16 phase edges (nb / m - 1 of them, m = 2 with a contact
+//! File layout (little endian): magic `SNN2`, u16 w, h, hidden1, hidden2, groups (15), scalars (12), f32 eval_per_logit; then f32 arrays
+//! b1[h1], scalar_w[12][h1], w1[feature][h1], b2[nb][h2], w2[nb][h1][h2], w3[nb][h2], b3[nb]. With `--square`, w2 is [nb][2 h1][h2] and w3 [nb][2 h2].
+//! Between the header and the arrays are u16 nb, u16 flags and the u16 phase edges (nb / m - 1 of them, m = 2 with a contact
 //! distance, else 1). Flags: bits 1-6 the contact distance (0 = none), bit 7 `--canon-diag`, bits 8-10 the radius R of `--near`, bit 11
-//! `--canon`, bit 12 `--no-hand`, bit 13 `--square`. The other bits belonged to removed options and must be 0.
+//! `--canon`, bit 12 (always set: the net is the whole
+//! eval), bit 13 `--square`. The other bits belonged to removed options and must be 0.
 //!
 //! Buckets: each has its own two upper layers. A position's bucket is the number of edges its total snake length is at or above; with a
 //! contact distance, twice that, plus one when the heads are at most that many steps apart.
@@ -28,15 +28,12 @@
 //! `--canon-diag` (square boards): also across the diagonal, so that the head is not above it: eight copies.
 //! `--near R`: the (2R+1) x (2R+1) cells around each head are inputs too, numbered by their place relative to that head; their rows of w1
 //! come after the board's. The cells off the board are summed into one row per head square when the net is loaded.
-use std::{arch::x86_64::*, cell::Cell, mem::MaybeUninit, sync::OnceLock};
+use std::{arch::x86_64::*, mem::MaybeUninit, sync::OnceLock};
 
 use crate::{bitboard::BitBoard, config::AiConfig, grid::Grid, model::AgentState, voronoi::VoronoiResult};
 
-/// The correction is never more than this many logits, whatever the scale of the hand eval. train.py has no limit, so this only guards against
-/// wild outputs. (A limit of 100 territory cells, about 0.65 logits on 11x11, cost 15 Elo there.)
-const NN_CAP_LOGITS: f32 = 2.0;
-/// The same for a net that is the whole eval (train.py --no-hand): its output stands in for the hand eval, so it must reach near-certainty.
-const PURE_CAP_LOGITS: f32 = 12.0;
+/// The output is never more than this many logits either way, so no position scores like a finished game.
+const NN_CAP_LOGITS: f32 = 12.0;
 
 /// The eat reward on a board with a net, in percent of the engine's: the net already values length, and the search adds the reward on top.
 /// Benched with `t11fresh`: the best values differ a lot between the boards (+24 Elo on 11x11, +10 on 9x9 over 100 percent).
@@ -48,7 +45,6 @@ const N_SCALARS: usize = 12;
 /// Planes of w*h one-hot cells: 0 my head, 1 the enemy's, 2-7 my body by turns until the segment frees its cell, 8-13 the enemy's, 14 food,
 /// 15 my territory, 16 the enemy's.
 const N_PLANES: usize = 17;
-const UNIT_SCALE: f32 = 65_300.0;
 /// Turns until a body segment frees its cell: 1 | 2 | 3-4 | 5-7 | 8-12 | 13+ (bucket = number of edges <= ttl).
 const BODY_EDGES: [i32; 5] = [2, 3, 5, 8, 13];
 /// `BODY_EDGES.iter().filter(|&&e| e <= ttl).count()` for ttl 0..=13 (more than 13 is the same as 13).
@@ -77,9 +73,12 @@ const MAX_SEEN: usize = 512;
 /// What a cell of a --near window holds: 0-5 my body by bucket, 6-11 the enemy's, 12 food, 13 the other head, 14 off the board (train.py `build_near`).
 const NEAR_CLASSES: usize = 15;
 
-/// (width, height, file) of every net the engine knows. Filled in by ../prepare.py.
+/// (width, height, file) of every net the engine has. bench-depth/prepare.py puts other nets between the two marks (`nn@<tag>`).
 const WEIGHTS: &[(i32, i32, &[u8])] = &[
-    /*WEIGHTS*/
+    // nets begin
+    (11, 11, include_bytes!("../nets/nn_11x11.bin")),
+    (9, 9, include_bytes!("../nets/nn_9x9.bin")),
+    // nets end
 ];
 
 /// A table whose first element is on a 64-byte cache line: a row of the first layer is 128 bytes, and from an arbitrary address it
@@ -108,7 +107,7 @@ impl<T> std::ops::Deref for Aligned<T> {
     }
 }
 
-struct Net {
+pub(crate) struct Net {
     w: i32,
     h: i32,
     h1: usize,
@@ -141,33 +140,27 @@ struct Net {
     w2: Aligned<f32>,
     w3: Vec<f32>,
     b3: Vec<f32>,
-    /// The output is the whole eval, not a correction on the hand eval, which the net then does not get as an input either.
-    pure: bool,
     /// `--square`: the upper layers get every clipped number and its square, so `w2` has `2 * h1` inputs and `w3` `2 * h2`.
     square: bool,
 }
 
 fn parse(bytes: &[u8]) -> Net {
-    let new = &bytes[0..4] == b"SNN2";
-    assert!(new || &bytes[0..4] == b"SNN1", "bad net file");
+    assert!(&bytes[0..4] == b"SNN2", "bad net file");
     let u16_at = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]) as usize;
     let (w, h, h1, h2, groups, scalars) = (u16_at(4), u16_at(6), u16_at(8), u16_at(10), u16_at(12), u16_at(14));
-    let flags = if new { u16_at(22) } else { 0 };
+    let flags = u16_at(22);
     assert!(groups == 15 && scalars == N_SCALARS && flags & !0x3FFE == 0, "net file uses an option that was removed");
     assert!(h1 % 8 == 0 && h1 <= MAX_H1 && h2 % 8 == 0 && h2 <= MAX_H2, "net file does not fit this engine");
     let eval_per_logit = f32::from_le_bytes(bytes[16..20].try_into().unwrap());
-    let (mut nb, mut contact, mut edges, mut at) = (1, 0, vec![], 20);
-    if new {
-        nb = u16_at(20);
-        contact = ((flags & 0x007F) >> 1) as i32;
-        let n_edges = nb / (if contact > 0 { 2 } else { 1 }) - 1;
-        edges = (0..n_edges).map(|i| u16_at(24 + 2 * i) as i32).collect();
-        at = 24 + 2 * n_edges;
-    }
+    let nb = u16_at(20);
+    let contact = ((flags & 0x007F) >> 1) as i32;
+    let n_edges = nb / (if contact > 0 { 2 } else { 1 }) - 1;
+    let edges = (0..n_edges).map(|i| u16_at(24 + 2 * i) as i32).collect();
+    let mut at = 24 + 2 * n_edges;
     let near = (flags >> 8) & 7;
     let canon = flags & 0x0800 != 0;
     let diag = canon && flags & 0x0080 != 0;
-    let pure = flags & 0x1000 != 0;
+    assert!(flags & 0x1000 != 0, "a net that corrects the hand eval: train it again (train.py)");
     let square = flags & 0x2000 != 0;
     let wide = if square { 2 } else { 1 };
     assert!(near <= 5 && nb >= 1 && nb <= MAX_NB && (!diag || w == h), "net file does not fit this engine");
@@ -201,7 +194,7 @@ fn parse(bytes: &[u8]) -> Net {
     let w3 = take(nb * wide * h2);
     let b3 = take(nb);
     assert_eq!(at, bytes.len(), "net file has the wrong size");
-    Net { w: w as i32, h: h as i32, pure, square, h1, h2, edges, contact, eval_per_logit, b1, scalar_w, mirror_rows, diag, near, near_base: board_inputs, wall_base, window: window_table(w, h, near, copies), w1: Aligned::new(tables), w1_scale, tile_base, tile_groups, b2, w2: Aligned::new(w2), w3, b3 }
+    Net { w: w as i32, h: h as i32, square, h1, h2, edges, contact, eval_per_logit, b1, scalar_w, mirror_rows, diag, near, near_base: board_inputs, wall_base, window: window_table(w, h, near, copies), w1: Aligned::new(tables), w1_scale, tile_base, tile_groups, b2, w2: Aligned::new(w2), w3, b3 }
 }
 
 /// Where the square (x, y) is on the board mirrored by `mirror` (bit 0 left-right, bit 1 up-down, bit 2 then across the diagonal, which only
@@ -322,19 +315,6 @@ fn quantize(w: &[f32], stride: usize, max_active: usize) -> (Vec<i16>, f32) {
 
 static NETS: OnceLock<Vec<Net>> = OnceLock::new();
 
-thread_local! {
-    static HAND_ONLY: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Runs `f` with the correction switched off on this thread, so `evaluate` is the hand eval alone (the data generator records that,
-/// whichever engine plays: the net is trained as a correction to it).
-pub fn hand_only<R>(f: impl FnOnce() -> R) -> R {
-    let before = HAND_ONLY.with(|h| h.replace(true));
-    let result = f();
-    HAND_ONLY.with(|h| h.set(before));
-    result
-}
-
 /// The first `len` elements of a buffer that has been written up to there.
 ///
 /// # Safety
@@ -429,10 +409,10 @@ unsafe fn sum_rows(w1: &[i16], feats: &[u16], stride: usize, out: &mut [MaybeUni
 }
 
 impl Net {
-    /// The net's output (a logit correction) for `me` against `enemy`; `hand` is the static score the engine computed.
+    /// The net's output (the logit of winning) for `me` against `enemy`.
     #[allow(clippy::too_many_arguments)]
     fn forward<const W: usize, const N: usize>(
-        &self, grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState, v: &VoronoiResult, mine: &BitBoard<W, N>, theirs: &BitBoard<W, N>, hand: i32,
+        &self, grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState, v: &VoronoiResult, mine: &BitBoard<W, N>, theirs: &BitBoard<W, N>,
     ) -> f32 {
         let (h1, n) = (self.h1, (self.w * self.h) as usize);
         // The active features (rows of w1) are listed first and summed afterwards.
@@ -524,7 +504,7 @@ impl Net {
             (my_t - en_t) / n as f32,
             never(v.my_food_turn),
             never(v.en_food_turn),
-            if self.pure { 0.0 } else { (hand as f32 / UNIT_SCALE).clamp(-6.0, 6.0) / 6.0 },
+            0.0, // was the hand eval
             grid.food.count_ones() as f32 / 10.0,
         ];
         // The bucket picks the upper layers.
@@ -647,37 +627,33 @@ fn nets() -> &'static [Net] {
     NETS.get_or_init(|| WEIGHTS.iter().map(|&(_, _, bytes)| parse(bytes)).collect())
 }
 
+/// The net of a board, if it has one. The first call loads all of them.
+pub(crate) fn net_for(w: i32, h: i32) -> Option<&'static Net> {
+    nets().iter().find(|n| n.w == w && n.h == h)
+}
+
 /// The config a move is searched with: the engine's, with the eat reward of the board where it has a net.
-pub fn board_config(cfg: &AiConfig, w: i32, h: i32) -> AiConfig {
+pub(crate) fn board_config(cfg: &AiConfig, w: i32, h: i32) -> AiConfig {
     let mut c = cfg.clone();
     let percent = match (w, h) {
         (11, 11) => EAT_PERCENT_11X11,
         (9, 9) => EAT_PERCENT_9X9,
         _ => 100,
     };
-    if nets().iter().any(|n| n.w == w && n.h == h) {
+    if net_for(w, h).is_some() {
         c.scores.eat_reward = (c.scores.eat_reward as i64 * percent / 100) as i32;
     }
     c
 }
 
-/// How much to add to the static score `hand` of this position (0 when there is no net for the board).
-#[allow(clippy::too_many_arguments)]
-pub fn delta<const W: usize, const N: usize>(
-    grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState, v: &VoronoiResult, mine: &BitBoard<W, N>, theirs: &BitBoard<W, N>, hand: i32,
-) -> i32 {
-    if HAND_ONLY.with(|h| h.get()) {
-        return 0;
+impl Net {
+    /// The static score of the position for `me`, in eval units.
+    pub(crate) fn eval<const W: usize, const N: usize>(
+        &self, grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState, v: &VoronoiResult, mine: &BitBoard<W, N>, theirs: &BitBoard<W, N>,
+    ) -> i32 {
+        let logit = self.forward(grid, me, enemy, v, mine, theirs);
+        (logit.clamp(-NN_CAP_LOGITS, NN_CAP_LOGITS) * self.eval_per_logit) as i32
     }
-    let Some(net) = nets().iter().find(|n| n.w == grid.width && n.h == grid.height) else {
-        return 0;
-    };
-    let logit = net.forward(grid, me, enemy, v, mine, theirs, hand);
-    if net.pure {
-        // The caller adds this to the hand eval.
-        return (logit.clamp(-PURE_CAP_LOGITS, PURE_CAP_LOGITS) * net.eval_per_logit) as i32 - hand;
-    }
-    (logit.clamp(-NN_CAP_LOGITS, NN_CAP_LOGITS) * net.eval_per_logit) as i32
 }
 
 #[cfg(test)]
@@ -686,10 +662,13 @@ mod tests {
     use crate::{config::AiConfig, heuristics::{eval_voronoi, evaluate}, model::FastBody};
     use snake_domain::Point;
 
-    /// Test positions written by train.py: per position u8 p (which snake is "me"), f32 the expected output, then the record
+    /// Test positions written by train.py (the .test files of ../nets): per position u8 p (which snake is "me"), f32 the expected output, then the record
     /// (harness/src/datagen.rs).
     const TESTS: &[(i32, i32, &[u8])] = &[
-        /*TESTS*/
+        // tests begin
+        (11, 11, include_bytes!("../nets/nn_11x11.test")),
+        (9, 9, include_bytes!("../nets/nn_9x9.test")),
+        // tests end
     ];
 
     struct Case {
@@ -698,8 +677,7 @@ mod tests {
         food: Vec<Point>,
         me: AgentState,
         enemy: AgentState,
-        /// The hand eval of this view, and each cell's territory owner (0 nobody, 1 snake 0, 2 snake 1) as the data holds them.
-        hand: i32,
+        /// Each cell's territory owner (0 nobody, 1 snake 0, 2 snake 1) as the data holds it.
         owners: Vec<u16>,
     }
 
@@ -728,8 +706,7 @@ mod tests {
                     b.sort_by_key(|&(k, _)| k);
                 }
                 let state = |s: usize| AgentState { body: FastBody::from_points(bodies[s].iter().map(|&(_, p)| p)), health: r[8 + s] as i32 };
-                let hand = i32::from_le_bytes(r[24 + 4 * p..28 + 4 * p].try_into().unwrap());
-                Case { p, expected, me: state(p), enemy: state(1 - p), food, hand, owners: cells.iter().map(|&c| (c >> 12) & 3).collect() }
+                Case { p, expected, me: state(p), enemy: state(1 - p), food, owners: cells.iter().map(|&c| (c >> 12) & 3).collect() }
             })
             .collect()
     }
@@ -741,7 +718,7 @@ mod tests {
         let mut checked = 0;
         for &(w, h, bytes) in TESTS {
             let net = nets.iter().find(|n| n.w == w && n.h == h).expect("no net for the test board");
-            for Case { p, expected, food, me, enemy, hand, owners } in cases(w, h, bytes) {
+            for Case { p, expected, food, me, enemy, owners } in cases(w, h, bytes) {
                 let mut grid = Grid::<3, 192>::from_state(w, h, &food, &me.body, &enemy.body);
                 let (v, mine, theirs) = eval_voronoi(&mut grid, &me, &enemy);
                 // The territory the data holds is the one the engine computes now.
@@ -750,11 +727,10 @@ mod tests {
                     let got = if mine.get(i) { 1 } else if theirs.get(i) { 2 } else { 0 };
                     assert_eq!(got, want, "territory differs from the data at cell {i}");
                 }
-                // `evaluate` is the hand eval plus the correction; the data holds the hand eval alone.
-                let full = evaluate(&mut grid, &me, &enemy, &cfg);
-                assert_eq!(full, hand + delta(&grid, &me, &enemy, &v, &mine, &theirs, hand), "static eval differs from the data");
-                assert_eq!(hand_only(|| evaluate(&mut grid, &me, &enemy, &cfg)), hand, "hand_only is not the hand eval");
-                let got = net.forward(&grid, &me, &enemy, &v, &mine, &theirs, hand);
+                if me.health > 0 && enemy.health > 0 {
+                    assert_eq!(evaluate(&mut grid, &me, &enemy, &cfg), net.eval(&grid, &me, &enemy, &v, &mine, &theirs), "the engine does not use the net");
+                }
+                let got = net.forward(&grid, &me, &enemy, &v, &mine, &theirs);
                 // Rounding the weights to 16 bits moves the output by about 1e-3; a feature that differs moves it by far more.
                 assert!((got - expected).abs() <= 1e-2 + 1e-2 * expected.abs(), "net output {got} but train.py computed {expected}");
                 checked += 1;
@@ -775,21 +751,21 @@ mod tests {
                 .map(|c| {
                     let mut grid = Grid::<3, 192>::from_state(w, h, &c.food, &c.me.body, &c.enemy.body);
                     let (v, mine, theirs) = eval_voronoi(&mut grid, &c.me, &c.enemy);
-                    (grid, c.me, c.enemy, v, mine, theirs, c.hand)
+                    (grid, c.me, c.enemy, v, mine, theirs)
                 })
                 .collect();
             let reps = 4000;
             let mut best = f64::MAX;
             let mut sink = 0f32;
             let mut bits = 0u64;
-            for (k, (g, me, en, v, m, th, hand)) in items.iter().enumerate() {
-                bits ^= (net.forward(g, me, en, v, m, th, *hand).to_bits() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15 ^ k as u64);
+            for (k, (g, me, en, v, m, th)) in items.iter().enumerate() {
+                bits ^= (net.forward(g, me, en, v, m, th).to_bits() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15 ^ k as u64);
             }
             for _ in 0..7 {
                 let t = std::time::Instant::now();
                 for _ in 0..reps {
-                    for (g, me, en, v, m, th, hand) in &items {
-                        sink += net.forward(g, me, en, v, m, th, *hand);
+                    for (g, me, en, v, m, th) in &items {
+                        sink += net.forward(g, me, en, v, m, th);
                     }
                 }
                 best = best.min(t.elapsed().as_secs_f64() * 1e9 / (reps * items.len()) as f64);

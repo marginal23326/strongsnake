@@ -54,7 +54,7 @@ use snake_domain::{Direction, FoodSettings, GameState, LcgRng, Point, SNAKE_STAR
 use crate::{Args, Pos, alive, base, fail, init_state, winner};
 
 mod eng {
-    use snake_ai_base::{AgentState, AiConfig, decide_move, grid::Grid, heuristics::{evaluate, eval_voronoi}, model::FastBody};
+    use snake_ai_base::{AgentState, AiConfig, decide_move, grid::Grid, heuristics::{eval_voronoi, hand_eval}, model::FastBody};
     use snake_domain::{Direction, Point};
 
     use crate::Pos;
@@ -89,13 +89,12 @@ mod eng {
         (owner, v.my_food_turn, v.en_food_turn)
     }
 
-    /// The hand-written static eval from snake `i`'s point of view, also when the engine that plays has a learned correction
-    /// (prepare.py gives a build without one a `nn::hand_only` that does nothing).
+    /// The hand-written static eval from snake `i`'s point of view (not what the engine scores with where it has a net).
     pub fn eval(p: &Pos, i: usize) -> i32 {
         let c = AiConfig::default();
         let (me, enemy, food) = view(p, i);
         let mut grid = Grid::<3, 192>::from_state(p.w, p.h, &food, &me.body, &enemy.body);
-        snake_ai_base::nn::hand_only(|| evaluate(&mut grid, &me, &enemy, &c))
+        hand_eval(&mut grid, &me, &enemy, &c)
     }
 }
 

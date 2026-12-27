@@ -3,10 +3,9 @@
 
     python3 nn/train.py --data nn_data --board 11x11 --out nn/weights/<tag>     (see --help; the defaults are the recipe in use)
 
-What the net is. It does not replace the hand-written eval, it corrects it: the logit that the snake "me" wins is
-    z = a * hand_eval + net(position)
-with `a` fitted once (hand eval alone as a logistic predictor) and the net's last layer starting at zero, so training can only improve on
-the eval the engine has now. At play time the engine adds `net / a` to its score (`nn.rs`). The net is an NNUE-style one: sparse one-hot
+What the net is. It is the engine's whole static eval on its board: the logit that the snake "me" wins, which the engine scales to eval units
+(`crates/snake-ai/src/nn.rs`). The scale comes from `a`, the hand eval alone fitted once as a logistic predictor (or --unit-from). The net is
+an NNUE-style one: sparse one-hot
 cell features -> `--hidden` units (clipped to 0..1) -> 32 -> 1, plus a few dense numbers (lengths, health, territory sizes, ...).
 
 Inputs (17 planes of w*h one-hot cells, from the point of view of "me"): my head, the enemy's; my body by turns until each segment frees its
@@ -494,15 +493,14 @@ def main():
     ap.add_argument("--val-every", type=int, default=25, help="every this many games, one goes to validation")
     ap.add_argument("--init", default="", help="start from the weights of an earlier net instead of from nothing: a tag (nn/weights/<tag>/nn_<board>.bin) or a file name, where {board} stands for the board. Its hidden size, buckets and eval scale are used. Give a lower --lr and fewer --epochs with it")
     ap.add_argument("--no-fast", action="store_true", help="build dense inputs in torch instead of using fastcells.c (same mathematics, several times slower)")
-    ap.add_argument("--no-hand", action="store_true", help="the net is the whole eval: it is not added to the hand eval and does not get it as an input (the territory and food-turn inputs stay)")
+    ap.add_argument("--no-hand", action="store_true", help="no effect: every net is the whole eval now (kept so that old commands run)")
     ap.add_argument("--square", action="store_true", help="the two upper layers get the square of every clipped number beside the number itself (Stockfish's layers do); they cost a little more per evaluation")
-    ap.add_argument("--unit-from", default="", help="with --no-hand: write the output scale (eval units per logit) of an earlier net, a tag, instead of the one fitted on this data. The eat reward is a fixed number of units, so its best value only carries over between nets of one scale. Training is unaffected")
+    ap.add_argument("--unit-from", default="", help="write the output scale (eval units per logit) of an earlier net, a tag, instead of the one fitted on this data. The eat reward is a fixed number of units, so its best value only carries over between nets of one scale. Training is unaffected")
     ap.add_argument("--sure", action="store_true", help="a position whose teacher search saw a forced win or loss gets the target 1 or 0 (without this the cut of the teacher's score at 1e6 labels it about 0.85 on 11x11, though the game ends that way about 98 times in 100)")
     ap.add_argument("--seed", type=int, default=1)
     a_ = ap.parse_args()
     torch.manual_seed(a_.seed)
     np.random.seed(a_.seed)
-    assert a_.no_hand or not a_.unit_from, "--unit-from needs --no-hand: a net that corrects the hand eval is trained at the scale fitted on its data"
     w, h = map(int, a_.board.split("x"))
     n = w * h
     a_.canon = (2 if w == h else 1) if a_.canon_diag else int(a_.canon)      # 0 none, 1 the quarter, 2 the eighth (square boards)
@@ -542,8 +540,7 @@ def main():
             x, sc = build_sparse(fast, idx, p, f, flip, w, h, a_.contact > 0, a_.canon)
         else:
             x, sc = build(unpack_cells(cells[idx_t], f["len0"], f["len1"]), p, f, flip, w, h, a_.contact > 0, a_.canon, a_.near)
-        if a_.no_hand:
-            sc[:, 10] = 0.0                 # the hand eval among the dense numbers; nn.rs does the same
+        sc[:, 10] = 0.0                     # where the hand eval was among the dense numbers; nn.rs does the same
         p0 = p == 0
         sign = torch.where(p0, 1.0, -1.0)
         z = (f["res"].float() * sign + 1.0) / 2.0
@@ -572,14 +569,14 @@ def main():
         name = a_.init if a_.init.endswith(".bin") else os.path.join(os.path.dirname(os.path.abspath(__file__)), "weights", a_.init, "nn_{board}.bin")
         start = read_net(name.replace("{board}", a_.board))
         assert start["board"] == (w, h), "--init: that net is for another board"
+        assert start["no_hand"], "--init: that net corrects the hand eval; a net is the whole eval now"
         a_.hidden, a_.contact = start["h1"], start["contact"]
-        assert start["no_hand"] == a_.no_hand, "--init: a net trained with --no-hand needs it here, and one trained without must not have it"
         assert start["square"] == a_.square, "--init: a net trained with --square needs it here, and one trained without must not have it"
         assert start["canon"] == a_.canon, "--init: a net trained with --canon needs --canon here, and one trained without needs --no-canon"
         assert start["near"] in (0, a_.near), f"--init: that net was trained with --near {start['near']}"
         if start["near"] != a_.near:
             start["l1.weight"] = np.concatenate([start["l1.weight"], np.zeros((start["h1"], near_inputs(a_.near)), "<f4")], 1)
-        edges, a_eval = start["edges"], start["a_eval"]          # its output is a correction on the hand eval at its own scale
+        edges, a_eval = start["edges"], start["a_eval"]          # its output is at its own scale
         a_.buckets = len(edges) + 1
         print(f"--init {a_.init}: continuing that net; logit per eval unit {a_eval:.3g}, lengths cut at {edges}")
     assert 0 <= a_.contact < 64, "--contact is at most 63"
@@ -609,7 +606,7 @@ def main():
                     p = torch.full((len(idx),), pv, device=dev, dtype=torch.long)
                     x, sc, z, ev, sd, te, left = batch(idx, p, 0)
                     base = a_eval * ev.clamp(-1e6, 1e6)
-                    out = {"net": model(x, sc) if a_.no_hand else base + model(x, sc), "hand eval": base, "search score": a_search * sd.clamp(-1e6, 1e6),
+                    out = {"net": model(x, sc), "hand eval": base, "search score": a_search * sd.clamp(-1e6, 1e6),
                            "teacher": a_teach * te.clamp(-1e6, 1e6)}
                     for key, lg in out.items():
                         rows[key].append(bce(lg, z, reduction="none"))
@@ -629,7 +626,7 @@ def main():
 
     teach_scale = a_teach if a_.label_temp == 1.0 else a_teach * a_.label_temp
     print(f"targets: teacher logit per eval unit {a_teach:.3g} x label temperature {a_.label_temp}")
-    report(validate(net), "validation before training" + (" (the net given by --init)" if start else " (the net outputs 0)" if a_.no_hand else " (the net adds 0, so `net` = hand eval)"))
+    report(validate(net), "validation before training" + (" (the net given by --init)" if start else " (the net outputs 0)"))
     best, best_state = 1e9, None
     t_run = time.time()
     side = np.random.default_rng(a_.seed + 999).integers(0, 2, len(a), dtype=np.int8) if a_.one_side else None
@@ -650,7 +647,7 @@ def main():
             target = lam * z + (1 - lam) * teach
             if a_.sure:                     # the search scores a finished game +-1e9 and a draw -1e8 (left as it is: few such draws end drawn)
                 target = torch.where(te.abs() > 5e8, (te > 0).float(), target)
-            logit = net(x, sc) if a_.no_hand else a_eval * ev.clamp(-1e6, 1e6) + net(x, sc)
+            logit = net(x, sc)
             loss = bce(logit, target)
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -690,7 +687,7 @@ def main():
     data = {"positions": len(a), "read": sum(c[0] for c in counts.values()), "games": games, "tree_samples": int(leaf.sum()),
             "epochs": a_.epochs, "steps": a_.epochs * steps_per_epoch, "batch": a_.batch, "peak_mb": rss_mb()[1],
             "runs": {folder: c[2] for folder, c in counts.items()}}
-    unit = a_eval                   # only the file's output scale: a --no-hand net trains without it
+    unit = a_eval                   # only the file's output scale: training does not use it
     if a_.unit_from:
         unit = read_net(os.path.join(os.path.dirname(os.path.abspath(__file__)), "weights", a_.unit_from, f"nn_{a_.board}.bin"))["a_eval"]
         print(f"--unit-from {a_.unit_from}: {1 / unit:.0f} eval units per logit (this data would have given {1 / a_eval:.0f})")
@@ -702,13 +699,12 @@ def export(net, args, w, h, a_eval, originals, va_idx, dev, batch, w1_scale, dat
     path = f"{args.out}/nn_{w}x{h}.bin"
     nb, h1 = net.nb, args.hidden
     with open(path, "wb") as f:
-        new = nb > 1 or args.canon or args.near > 0 or args.no_hand or args.square
-        f.write(struct.pack("<4sHHHHHHf", MAGIC2 if new else MAGIC, w, h, h1, H2, GROUPS, N_SCALARS, 1.0 / a_eval))
-        if new:
-            # flags: bits 1-6 the contact distance, bit 7 --canon-diag, bits 8-10 --near, bit 11 --canon, bit 12 --no-hand, bit 13 --square
-            flags = 2 * net.contact + (args.near << 8) + (0x0800 if args.canon else 0) + (0x0080 if args.canon == 2 else 0) + (0x1000 if args.no_hand else 0) + (0x2000 if args.square else 0)
-            f.write(struct.pack("<HH", nb, flags))
-            f.write(struct.pack(f"<{net.edges.numel()}H", *[int(e) for e in net.edges.tolist()]))
+        f.write(struct.pack("<4sHHHHHHf", MAGIC2, w, h, h1, H2, GROUPS, N_SCALARS, 1.0 / a_eval))
+        # flags: bits 1-6 the contact distance, bit 7 --canon-diag, bits 8-10 --near, bit 11 --canon, bit 12 always (nn.rs: the net is the whole
+        # eval), bit 13 --square
+        flags = 2 * net.contact + (args.near << 8) + (0x0800 if args.canon else 0) + (0x0080 if args.canon == 2 else 0) + 0x1000 + (0x2000 if args.square else 0)
+        f.write(struct.pack("<HH", nb, flags))
+        f.write(struct.pack(f"<{net.edges.numel()}H", *[int(e) for e in net.edges.tolist()]))
         f.write(sd["l1.bias"].tobytes())
         f.write(np.ascontiguousarray(sd["ls.weight"].T).tobytes())     # [scalar][h1]
         f.write(np.ascontiguousarray(sd["l1.weight"].T).tobytes())     # [feature][h1]

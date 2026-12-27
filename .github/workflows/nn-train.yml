@@ -75,7 +75,7 @@ jobs:
       - name: Install
         if: steps.has.outputs.files != '0'
         run: pip install --break-system-packages numpy torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
-      # The net corrects the hand eval, so the positions get the one of today's engine (or of `eval`), whatever they were made with.
+      # The positions get the hand eval of today's engine (or of `eval`), whatever they were made with: train.py takes the output scale from it.
       - name: Compute the hand eval of the positions again
         if: steps.has.outputs.files != '0'
         working-directory: bench-depth

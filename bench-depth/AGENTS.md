@@ -19,15 +19,14 @@ dispatches the runs and pastes the summaries back.
 | `harness/` | the Rust program: `match` (play), `gen` (training data), `cost` (nodes and ns per node). `key=value` arguments, see `src/main.rs` |
 | `run.py` | runs `match` workers, and turns their `PAIR` lines into the summary tables |
 | `patches/` | variants that are more than a constant: `patches/<name>.patch` is the variant `<name>` |
-| `nn/nn.rs` | the engine side of the learned eval (copied into the engine by `prepare.py`) |
+| `../crates/snake-ai/src/nn.rs`, `../crates/snake-ai/nets/` | the engine's eval on boards with a net, and the nets. `prepare.py` swaps the nets for `nn@<tag>` |
 | `nn/train.py`, `fastcells.{py,c}` | the trainer. The features are defined in all of `nn.rs`, `train.py` and `fastcells.c`: change them together |
 | `nn/gen.py`, `resolve_data.py`, `datasets.txt` | data generation; names of data runs and their download |
 | `nn/rescore.py` | computes the hand eval of recorded positions again (`nn-train` does it before every training) |
 | `nn/score.py` | scores nets on a yardstick data set in minutes |
-| `nn/weights/<tag>/` | committed nets, used as `nn@<tag>`: `first` (the first one), `t5it2all`, `t6canon`, `t10all`, `t11fresh`, `t15pure`, `t17sq` (the current base) |
-| `spsa.py`, `tune/` | tunes eval weights on game results (`spsa.yml` applies `patches/eval.patch` first) |
+| `nn/weights/<tag>/` | committed nets, used as `nn@<tag>`: `t17sq` (the one in the engine) |
 
-Workflows (`.github/workflows/`): `nn-data` (positions) -> `nn-exp` (= `nn-train` + `bench-depth`); `nn-score`, `cost-diag`, `spsa`.
+Workflows (`.github/workflows/`): `nn-data` (positions) -> `nn-exp` (= `nn-train` + `bench-depth`); `nn-score`, `cost-diag`.
 `trainer.yml` belongs to the engine's own trainer (`src/services/trainer`), not to this folder.
 
 ## Commands
@@ -46,7 +45,7 @@ gh workflow run nn-exp.yml -R $repo -f name=t9a -f data="std sh9" -f train_args=
 Smoke test locally (Linux, seconds):
 
 ```bash
-cd bench-depth && CAND=nn@t6canon python3 prepare.py && cargo build --release --manifest-path harness/Cargo.toml
+cd bench-depth && CAND=nn@t17sq python3 prepare.py && cargo build --release --manifest-path harness/Cargo.toml
 ./harness/target/release/harness match seed=1 pairs=2 board=11x11 turns=1500 a=cand:3 b=base:3 secs=60
 (cd cand && cargo test --release -p snake-ai-cand nn)     # parity: the engine computes what train.py computed (the nets' .test files)
 ```
@@ -67,7 +66,8 @@ cd bench-depth && CAND=nn@t6canon python3 prepare.py && cargo build --release --
 - GitHub deletes artifacts (the training data) after 90 days by default. Data that matters has to be kept elsewhere or made again.
 - Seeds differ by data run number, and `train.py` drops repeated positions.
 - The teacher's score is a leaf eval plus the eat rewards on its line (`teacher_eat`).
-- When another net becomes the base: change the defaults of `nn-exp` `base` and `nn-data` `engine`.
+- When another net wins: copy its `.bin` and `.test` files into `crates/snake-ai/nets/`, and change the defaults of `nn-exp` `base` and
+  `nn-data` `engine`.
 - A running or queued workflow uses the commit it was dispatched at, so changing `main` does not disturb it.
 
 ## Already tried
@@ -97,7 +97,9 @@ Net training, Elo against `t5it2all` at depth 4 (all / 11x11 / 16x9), 2026-12; a
 - `t15pure` (the `--no-hand` net) against the engine without a net: +320 at equal depth 4; with the net at a `5~6` mix against depth 6,
   +208 (11x11 +341, 9x9 +187). Its eat reward: 11x11 lost 6 at both 15 and 70 percent; 9x9 was level at 100 and lost 18 at 230. Kept.
 - `--square` on top of `--no-hand` (`t17sq`): +12 on 11x11, +15 on 9x9 at equal depth. Adopted: the `nn-exp` defaults train this way.
-- The hand eval a net was trained on must be the one it runs with: other eval weights under `t6canon` lost 119.
+- The engine carries `t17sq`'s nets (the lines above are from when a net was a variant; `none` now means the engine with them). The hand
+  eval only judges boards without a net: its weights, and `trainer`'s tuning of them, change nothing on 11x11 and 9x9 except the eat reward
+  and urgency, which belong to the search.
 - The best values of `--lr`, `--lam`, `--label-temp`, `--buckets`, `--contact`, `--tree-keep` are noted in `train.py --help`.
 - Depth-3 self-play added to the data: 16x9 +21, 11x11 -11.
 

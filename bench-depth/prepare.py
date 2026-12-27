@@ -6,14 +6,15 @@ against the other; after this, `cargo build --release --manifest-path harness/Ca
 
 A variant is one of these, or several joined with `+` (applied in that order):
 
-  none
-  nn@<tag>               the learned eval correction with the nets of nn/weights/<tag>/ (nn_<w>x<h>.bin; the .test file next to it, if
-                         there is one, goes into the parity test `cargo test -p snake-ai-cand nn`). Costs time per leaf.
+  none                   the engine as it is, with its nets (crates/snake-ai/nets)
+  nn@<tag>               the engine with the nets of nn/weights/<tag>/ instead (nn_<w>x<h>.bin; the .test file next to it, if there is
+                         one, goes into the parity test `cargo test -p snake-ai-cand nn`); a board the tag has no net for gets the hand eval
   set_<field>_<value>    a default of AiConfig, by its field name: set_territory_control_3000, set_eat_urgency_16, set_draw_-5000000
   const_<NAME>_<value>   any `const NAME: type = ...;` of the engine: const_CONTACT_MAX_EXTENSIONS_0, const_RELEASE_TURNS_8
   <name>                 patches/<name>.patch, a diff against the repo root. A new idea that is more than a constant goes here.
   rev_<sha>              the engine as of that commit (needs full git history). First in a combination, and for CAND only: the harness
-                         plays the games, and generates data, with BASE's rules and eval.
+                         plays the games, and generates data, with BASE's rules and eval. Not combined with nn@ for commits
+                         from before the net was part of the engine.
 
 Everything fails loudly when what it wants to change is not there (the engine moved on)."""
 import glob, os, re, shutil, subprocess, sys
@@ -31,17 +32,6 @@ edition = "2024"
 license = "MIT"
 version = "0.1.0"
 """
-
-# The data generator records the hand eval through this switch; a build without the learned eval gets one that does nothing.
-NO_NET_STUB = """
-/// bench-depth stand-in: this build has no learned correction, so the eval is the hand eval already.
-pub mod nn {
-    pub fn hand_only<R>(f: impl FnOnce() -> R) -> R {
-        f()
-    }
-}
-"""
-
 
 def read(path):
     with open(path) as f:
@@ -88,36 +78,30 @@ def apply_const(crates, spec):
 
 
 def apply_nn(crates, tag):
-    """Puts nn/nn.rs, with the nets of the tag baked in, into the engine as `nn`, and adds its output to every leaf eval."""
+    """Replaces the engine's nets (crates/snake-ai/nets) by those of the tag."""
     folder = f"{HERE}/nn/weights/{tag}"
     weights = sorted(glob.glob(f"{folder}/nn_*x*.bin"))
     if not weights:
         sys.exit(f"no nets in {folder} (nn/train.py --out writes nn_<w>x<h>.bin)")
-    src = f"{crates}/snake-ai/src"
-    os.makedirs(f"{src}/nn_weights", exist_ok=True)
+    nets = f"{crates}/snake-ai/nets"
+    shutil.rmtree(nets, ignore_errors=True)
+    os.makedirs(nets)
     entries, tests = [], []
     for path in weights:
         name = os.path.basename(path)
         w, h = re.fullmatch(r"nn_(\d+)x(\d+)\.bin", name).groups()
-        shutil.copy(path, f"{src}/nn_weights/{name}")
-        entries.append(f'    ({w}, {h}, include_bytes!("nn_weights/{name}")),\n')
+        shutil.copy(path, f"{nets}/{name}")
+        entries.append(f'    ({w}, {h}, include_bytes!("../nets/{name}")),\n')
         test = path[:-4] + ".test"
         if os.path.exists(test):
-            shutil.copy(test, f"{src}/nn_weights/{os.path.basename(test)}")
-            tests.append(f'        ({w}, {h}, include_bytes!("nn_weights/{os.path.basename(test)}")),\n')
-    shutil.copy(f"{HERE}/nn/nn.rs", f"{src}/nn.rs")
-    swap(f"{src}/nn.rs", "    /*WEIGHTS*/\n", "".join(entries))
-    swap(f"{src}/nn.rs", "        /*TESTS*/\n", "".join(tests))
-    swap(f"{src}/lib.rs", "pub mod model;\n", "pub mod model;\npub mod nn;\n")
-    heur = f"{src}/heuristics.rs"
-    # The call needs the territory cells. The eval may keep them already (patches/eval.patch does).
-    kept = "    let (voronoi, my_cells, enemy_cells) = eval_voronoi(grid, me, enemy);\n"
-    if kept in read(heur):
-        swap(heur, kept, kept + "    let (nn_mine, nn_theirs) = (my_cells, enemy_cells);\n")
-    else:
-        swap(heur, "    let voronoi = eval_voronoi(grid, me, enemy).0;\n", "    let (voronoi, nn_mine, nn_theirs) = eval_voronoi(grid, me, enemy);\n")
-    swap(f"{src}/brain.rs", "cfg: Arc::new(cfg.clone()),", "cfg: Arc::new(crate::nn::board_config(cfg, cols, rows)),")
-    swap(heur, "\n    score\n}\n", "\n    score += crate::nn::delta(grid, me, enemy, &voronoi, &nn_mine, &nn_theirs, score);\n    score\n}\n")
+            shutil.copy(test, f"{nets}/{os.path.basename(test)}")
+            tests.append(f'        ({w}, {h}, include_bytes!("../nets/{os.path.basename(test)}")),\n')
+    source = f"{crates}/snake-ai/src/nn.rs"
+    for mark, lines in (("nets", entries), ("tests", tests)):
+        text, n = re.subn(rf"(// {mark} begin\n).*?([ ]*// {mark} end\n)", lambda m: m[1] + "".join(lines) + m[2], read(source), flags=re.S)
+        if n != 1:
+            sys.exit(f"no `// {mark} begin` ... `// {mark} end` in {source}")
+        write(source, text)
 
 
 def apply_variant(tree, variant):
@@ -159,9 +143,6 @@ def main():
     cand_variant, base_variant = os.environ.get("CAND") or "none", os.environ.get("BASE") or "none"
     cand = build("cand", cand_variant)
     base = build("base", base_variant)
-    lib = f"{base}/crates/snake-ai/src/lib.rs"
-    if "mod nn;" not in read(lib):
-        write(lib, read(lib) + NO_NET_STUB)
     # Cargo cannot hold two packages of one name in a lockfile, so the candidate gets its own names.
     for crate in CRATES:
         manifest = f"{cand}/crates/{crate}/Cargo.toml"

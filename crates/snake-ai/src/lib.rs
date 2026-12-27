@@ -5,6 +5,7 @@ pub mod floodfill;
 pub mod grid;
 pub mod heuristics;
 pub mod model;
+mod nn;
 pub mod search;
 pub mod tt;
 pub mod voronoi;

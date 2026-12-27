@@ -346,6 +346,7 @@ fn fallback_move<const W: usize, const N: usize>(grid: &Grid<W, N>, me: &AgentSt
 
 pub fn warm_up_runtime(cols: i32, rows: i32, cfg: &AiConfig) {
     let _ = get_or_init_zobrist(cols, rows);
+    let _ = crate::nn::net_for(cols, rows); // loads the nets
     return_tt(take_tt(cfg));
 }
 
@@ -441,7 +442,7 @@ where
         grid: grid.clone(),
         me: me.clone(),
         enemy: enemy.clone(),
-        cfg: Arc::new(cfg.clone()),
+        cfg: Arc::new(crate::nn::board_config(cfg, cols, rows)),
         zobrist: zobrist.clone(),
         initial_hash,
         grid_size,

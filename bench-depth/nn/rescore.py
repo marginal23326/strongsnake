@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Gives every position under DIR the hand eval of the `base` build of the harness, in place. A net is a correction on the hand eval, so it has
-to be trained on the eval it will run with; this way data made with an older one does not have to be made again.
+"""Gives every position under DIR the hand eval of the `base` build of the harness, in place. train.py takes the
+scale of a net's output from it; this way data made with an older hand eval does not have to be made again.
 
     BASE=<variant> python3 prepare.py && cargo build --release --manifest-path harness/Cargo.toml      (BASE=none: the engine as it is)
     python3 nn/rescore.py DIR
