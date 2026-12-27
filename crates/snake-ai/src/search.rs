@@ -1,6 +1,7 @@
 use snake_domain::{Direction, Point};
 
 use crate::{
+    bitboard::BitBoard,
     config::AiConfig,
     grid::Grid,
     heuristics::{evaluate, is_dense_tail_race},
@@ -154,39 +155,61 @@ fn tail_cell_if_freed(body: &FastBody) -> Option<Point> {
 
 fn get_safe_neighbors<const W: usize, const N: usize>(grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState) -> MoveList
 {
+    timed_move_gen(1, || neighbors_in(grid, me, &blocked_cells(grid, me, enemy)))
+}
+
+/// `get_safe_neighbors` for both sides, working out the blocked cells once.
+fn get_safe_neighbor_pair<const W: usize, const N: usize>(grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState) -> (MoveList, MoveList)
+{
+    timed_move_gen(2, || {
+        let blocked = blocked_cells(grid, me, enemy);
+        (neighbors_in(grid, me, &blocked), neighbors_in(grid, enemy, &blocked))
+    })
+}
+
+#[inline(always)]
+#[cfg_attr(not(feature = "profiling"), allow(unused_variables))]
+fn timed_move_gen<T>(calls: u64, generate: impl FnOnce() -> T) -> T {
     #[cfg(feature = "profiling")]
     {
         let start = std::time::Instant::now();
-        let res = get_safe_neighbors_inner(grid, me, enemy);
+        let res = generate();
         crate::PERF_STATS.with(|s| {
             let mut st = s.borrow_mut();
-            st.move_gen_calls += 1;
+            st.move_gen_calls += calls;
             st.move_gen_duration += start.elapsed();
         });
         res
     }
     #[cfg(not(feature = "profiling"))]
     {
-        get_safe_neighbors_inner(grid, me, enemy)
+        generate()
     }
 }
 
-fn get_safe_neighbors_inner<const W: usize, const N: usize>(grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState) -> MoveList
+/// Occupied cells, less the tails that will have left when the heads arrive.
+#[inline(always)]
+fn blocked_cells<const W: usize, const N: usize>(grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState) -> BitBoard<W, N>
+{
+    let mut blocked = grid.occupied();
+    for tail in [&me.body, &enemy.body].into_iter().filter_map(tail_cell_if_freed) {
+        blocked.unset(grid.idx(tail.x, tail.y));
+    }
+    blocked
+}
+
+#[inline(always)]
+fn neighbors_in<const W: usize, const N: usize>(grid: &Grid<W, N>, me: &AgentState, blocked: &BitBoard<W, N>) -> MoveList
 {
     let mut list = MoveList::new();
     if me.body.is_empty() {
         return list;
     }
     let head = me.body.head();
-    let occupied = grid.occupied();
-    let freed_tails = [tail_cell_if_freed(&me.body), tail_cell_if_freed(&enemy.body)];
 
     for (dx, dy, dir, dir_int) in DIRECTIONS {
         let (x, y) = (head.x + dx, head.y + dy);
-        if x < 0 || y < 0 || x >= grid.width || y >= grid.height {
-            continue;
-        }
-        if occupied.get(grid.idx(x, y)) && !freed_tails.contains(&Some(Point { x, y })) {
+        if x < 0 || y < 0 || x >= grid.width || y >= grid.height || blocked.get(grid.idx(x, y)) {
             continue;
         }
         list.push(SearchMove { x, y, dir, dir_int });
@@ -227,15 +250,11 @@ fn direction_index(dir: Direction) -> usize {
     }
 }
 
+/// What a move changed in its snake; the boards are restored from a copy.
 #[derive(Clone, Copy)]
 struct MoveUndo {
-    x: i32,
-    y: i32,
-    cell_id: i8,
-    original_head_val: i8,
     old_health: i32,
     popped_tail: Option<Point>,
-    tail_restore: Option<(i32, i32, i8)>,
 }
 
 #[inline(always)]
@@ -273,7 +292,6 @@ fn make_move<const W: usize, const N: usize>(
     }
 
     let mut popped_tail = None;
-    let mut tail_restore = None;
     if !ate_food {
         let tail = me.body.pop_back();
         popped_tail = Some(tail);
@@ -285,7 +303,6 @@ fn make_move<const W: usize, const N: usize>(
                     grid.clear_unchecked(tail.x, tail.y, original_tail_val);
                     next_hash = zobrist.xor_unchecked(next_hash, tail.x, tail.y, cell_id);
                 }
-                tail_restore = Some((tail.x, tail.y, original_tail_val));
             }
         }
     }
@@ -297,29 +314,12 @@ fn make_move<const W: usize, const N: usize>(
 
     (
         next_hash,
-        MoveUndo {
-            x: mv.x,
-            y: mv.y,
-            cell_id,
-            original_head_val,
-            old_health,
-            popped_tail,
-            tail_restore,
-        },
+        MoveUndo { old_health, popped_tail },
     )
 }
 
 #[inline(always)]
-fn unmake_move<const W: usize, const N: usize>(grid: &mut Grid<W, N>, me: &mut AgentState, undo: MoveUndo) {
-    unsafe {
-        grid.replace_unchecked(undo.x, undo.y, undo.cell_id, undo.original_head_val);
-    }
-    if let Some((tx, ty, tv)) = undo.tail_restore {
-        unsafe {
-            grid.replace_unchecked(tx, ty, 0, tv);
-        }
-    }
-
+fn rewind_agent(me: &mut AgentState, undo: MoveUndo) {
     me.body.pop_front();
     if let Some(tail) = undo.popped_tail {
         me.body.push_back(tail);
@@ -382,9 +382,11 @@ fn outcome_score(outcome: TurnOutcome, depth: usize, cfg: &AiConfig) -> Option<i
     }
 }
 
-struct TurnUndo {
+struct TurnUndo<const W: usize, const N: usize> {
     me: MoveUndo,
     enemy: MoveUndo,
+    /// Food, my body, the enemy's body, as they were before the turn.
+    boards: [BitBoard<W, N>; 3],
 }
 
 fn make_turn<const W: usize, const N: usize>(
@@ -395,8 +397,9 @@ fn make_turn<const W: usize, const N: usize>(
     en_mv: SearchMove,
     zobrist: &Zobrist,
     current_hash: u64,
-) -> (u64, TurnUndo)
+) -> (u64, TurnUndo<W, N>)
 {
+    let boards = [grid.food, grid.my_body, grid.enemy_body];
     let (hash, my_undo) = make_move(grid, me, 0, my_mv, zobrist, current_hash);
     let (hash, en_undo) = make_move(grid, enemy, 1, en_mv, zobrist, hash);
     (
@@ -404,13 +407,15 @@ fn make_turn<const W: usize, const N: usize>(
         TurnUndo {
             me: my_undo,
             enemy: en_undo,
+            boards,
         },
     )
 }
 
-fn unmake_turn<const W: usize, const N: usize>(grid: &mut Grid<W, N>, me: &mut AgentState, enemy: &mut AgentState, undo: TurnUndo) {
-    unmake_move(grid, enemy, undo.enemy);
-    unmake_move(grid, me, undo.me);
+fn unmake_turn<const W: usize, const N: usize>(grid: &mut Grid<W, N>, me: &mut AgentState, enemy: &mut AgentState, undo: TurnUndo<W, N>) {
+    [grid.food, grid.my_body, grid.enemy_body] = undo.boards;
+    rewind_agent(enemy, undo.enemy);
+    rewind_agent(me, undo.me);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -831,8 +836,7 @@ pub fn search<const W: usize, const N: usize>(
     }
 
     let is_root = depth == ctx.root_depth;
-    let mut my_moves = get_safe_neighbors(grid, me, enemy);
-    let mut replies = get_safe_neighbors(grid, enemy, me);
+    let (mut my_moves, mut replies) = get_safe_neighbor_pair(grid, me, enemy);
 
     if my_moves.count == 0 {
         let enemy_doomed = replies.as_slice().iter().all(|&reply| starves(grid, enemy.health, reply));
