@@ -497,6 +497,7 @@ def main():
     ap.add_argument("--no-hand", action="store_true", help="the net is the whole eval: it is not added to the hand eval and does not get it as an input (the territory and food-turn inputs stay)")
     ap.add_argument("--square", action="store_true", help="the two upper layers get the square of every clipped number beside the number itself (Stockfish's layers do); they cost a little more per evaluation")
     ap.add_argument("--unit-from", default="", help="with --no-hand: write the output scale (eval units per logit) of an earlier net, a tag, instead of the one fitted on this data. The eat reward is a fixed number of units, so its best value only carries over between nets of one scale. Training is unaffected")
+    ap.add_argument("--sure", action="store_true", help="a position whose teacher search saw a forced win or loss gets the target 1 or 0 (without this the cut of the teacher's score at 1e6 labels it about 0.85 on 11x11, though the game ends that way about 98 times in 100)")
     ap.add_argument("--seed", type=int, default=1)
     a_ = ap.parse_args()
     torch.manual_seed(a_.seed)
@@ -647,6 +648,8 @@ def main():
             teach = torch.sigmoid(teach_scale * te.clamp(-1e6, 1e6))
             lam = a_.lam * (1.0 - leaf_t[torch.as_tensor(idx, device=dev)].float())      # a tree sample has no result of its own: the teacher alone
             target = lam * z + (1 - lam) * teach
+            if a_.sure:                     # the search scores a finished game +-1e9 and a draw -1e8 (left as it is: few such draws end drawn)
+                target = torch.where(te.abs() > 5e8, (te > 0).float(), target)
             logit = net(x, sc) if a_.no_hand else a_eval * ev.clamp(-1e6, 1e6) + net(x, sc)
             loss = bce(logit, target)
             opt.zero_grad(set_to_none=True)
