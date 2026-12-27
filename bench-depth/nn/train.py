@@ -496,7 +496,7 @@ def main():
     ap.add_argument("--no-hand", action="store_true", help="no effect: every net is the whole eval now (kept so that old commands run)")
     ap.add_argument("--square", action="store_true", help="the two upper layers get the square of every clipped number beside the number itself (Stockfish's layers do); they cost a little more per evaluation")
     ap.add_argument("--unit-from", default="", help="write the output scale (eval units per logit) of an earlier net, a tag, instead of the one fitted on this data. The eat reward is a fixed number of units, so its best value only carries over between nets of one scale. Training is unaffected")
-    ap.add_argument("--sure", action="store_true", help="a position whose teacher search saw a forced win or loss gets the target 1 or 0 (without this the cut of the teacher's score at 1e6 labels it about 0.85 on 11x11, though the game ends that way about 98 times in 100)")
+    ap.add_argument("--score-cut", type=float, default=1e6, help="the teacher's score is cut off at this many eval units before it becomes a target, so it sets how certain a decided position is labelled (1e6 is about 0.85 on 11x11; labelling forced results as certain lost 85 Elo there)")
     ap.add_argument("--seed", type=int, default=1)
     a_ = ap.parse_args()
     torch.manual_seed(a_.seed)
@@ -642,11 +642,9 @@ def main():
             x, sc, z, ev, sd, te, _ = batch(idx, p, flip)
             if a_.label == "score":
                 te = torch.where(leaf_t[torch.as_tensor(idx, device=dev)], te, sd)
-            teach = torch.sigmoid(teach_scale * te.clamp(-1e6, 1e6))
+            teach = torch.sigmoid(teach_scale * te.clamp(-a_.score_cut, a_.score_cut))
             lam = a_.lam * (1.0 - leaf_t[torch.as_tensor(idx, device=dev)].float())      # a tree sample has no result of its own: the teacher alone
             target = lam * z + (1 - lam) * teach
-            if a_.sure:                     # the search scores a finished game +-1e9 and a draw -1e8 (left as it is: few such draws end drawn)
-                target = torch.where(te.abs() > 5e8, (te > 0).float(), target)
             logit = net(x, sc)
             loss = bce(logit, target)
             opt.zero_grad(set_to_none=True)

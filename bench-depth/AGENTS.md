@@ -24,7 +24,7 @@ dispatches the runs and pastes the summaries back.
 | `nn/gen.py`, `resolve_data.py`, `datasets.txt` | data generation; names of data runs and their download |
 | `nn/rescore.py` | computes the hand eval of recorded positions again (`nn-train` does it before every training) |
 | `nn/score.py` | scores nets on a yardstick data set in minutes |
-| `nn/weights/<tag>/` | committed nets, used as `nn@<tag>`: `t17sq` (the one in the engine) |
+| `nn/weights/<tag>/` | committed nets, used as `nn@<tag>`: `t17sq` (its 11x11 net is the engine's), `t19new` (its 9x9 net is) |
 
 Workflows (`.github/workflows/`): `nn-data` (positions) -> `nn-exp` (= `nn-train` + `bench-depth`); `nn-score`, `cost-diag`.
 `trainer.yml` belongs to the engine's own trainer (`src/services/trainer`), not to this folder.
@@ -66,8 +66,8 @@ cd bench-depth && CAND=nn@t17sq python3 prepare.py && cargo build --release --ma
 - GitHub deletes artifacts (the training data) after 90 days by default. Data that matters has to be kept elsewhere or made again.
 - Seeds differ by data run number, and `train.py` drops repeated positions.
 - The teacher's score is a leaf eval plus the eat rewards on its line (`teacher_eat`).
-- When another net wins: copy its `.bin` and `.test` files into `crates/snake-ai/nets/`, and change the defaults of `nn-exp` `base` and
-  `nn-data` `engine`.
+- When another net wins: copy its `.bin` and `.test` files into `crates/snake-ai/nets/`. The defaults of `nn-exp` `base` and `nn-data`
+  `engine` are `none`, the engine as it is, so nothing else changes; a data run's commit says which nets played it.
 - A running or queued workflow uses the commit it was dispatched at, so changing `main` does not disturb it.
 
 ## Already tried
@@ -102,6 +102,12 @@ Net training, Elo against `t5it2all` at depth 4 (all / 11x11 / 16x9), 2026-12; a
   and urgency, which belong to the search.
 - The best values of `--lr`, `--lam`, `--label-temp`, `--buckets`, `--contact`, `--tree-keep` are noted in `train.py --help`.
 - Depth-3 self-play added to the data: 16x9 +21, 11x11 -11.
+- Labelling forced wins and losses as certain (1 and 0), though the game ends that way about 98 times in 100: -85 on 11x11, -30 on
+  9x9 against `t17sq`. Removed. How certain a decided position is labelled matters a lot; `--score-cut` sets it.
+- Fresh data from `t17sq` (`g17e0 g17n9`, 18.9M 11x11 and 18.1M 9x9 positions used) against `t17sq` itself (82M and 58M): +94 on
+  9x9, -35 on 11x11 (`t19new`). The old 9x9 data had been played by the hand eval (its engine had no 9x9 net), the old 11x11 data by a
+  net. Who plays the games counts for far more than how many positions there are. `g17e0 g17n9` with `t19new` as the base is the
+  cheap screening setup (about 35 minutes of training a board).
 
 Search and eval (Elo against the engine of that day):
 
