@@ -107,3 +107,9 @@ Search and eval (Elo against the engine of that day):
 Removed from the code (find them in git history): trainer options `--linear --bands --lead --sealed --features --groups --td --loss-exp
 --dropout --init-out --teach-scale --factor --hidden2 --tree-only --keep`, the eval, territory, shape and fill-solver variants, late move
 reductions, weak-side data, the asymmetry and per-commit cost tools, the lost-position and proven-result reports.
+
+Net speed (measured on one machine, 2026-12; the net is under half of the cost of a searched position):
+
+- Tighter AVX2 code in `nn.rs`: about 18% less time per net evaluation, 6% less per searched position, same outputs.
+- Not worth it: updating the first layer incrementally (about 64 of 105 active rows change between evaluations), a cache of net outputs (only
+  7-9% of evaluations repeat), prefetching the rows (slower), a profile-guided build (no difference).

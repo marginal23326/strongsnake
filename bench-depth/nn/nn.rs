@@ -28,7 +28,7 @@
 //! `--canon-diag` (square boards): also across the diagonal, so that the head is not above it: eight copies.
 //! `--near R`: the (2R+1) x (2R+1) cells around each head are inputs too, numbered by their place relative to that head; their rows of w1
 //! come after the board's. The cells off the board are summed into one row per head square when the net is loaded.
-use std::{cell::Cell, mem::MaybeUninit, sync::OnceLock};
+use std::{arch::x86_64::*, cell::Cell, mem::MaybeUninit, sync::OnceLock};
 
 use crate::{bitboard::BitBoard, config::AiConfig, grid::Grid, model::AgentState, voronoi::VoronoiResult};
 
@@ -359,47 +359,49 @@ fn start_with<'a, T: Copy>(buf: &'a mut [MaybeUninit<T>], src: &[T]) -> &'a mut 
     unsafe { init_mut(buf, src.len()) }
 }
 
-/// `acc[c..c + L] += scalar_w[s * h1 + c..] * xs[s]` for every s in order, then `+= rows[c..] as f32 * inv_scale`, with the L sums in registers.
+/// `hidden[..8 * K] += vals[i] * w2[i * h2 + c..]` for every unit i set in `live` (bit i), with the outputs kept in K registers. (The engine only
+/// builds with AVX2, see voronoi.rs.)
+///
+/// # Safety
+/// `hidden` and every row `w2 + i * h2` must hold 8 * K floats, and `vals[i]` must be written for every bit of `live`.
 #[inline(always)]
-fn first_block<const L: usize>(acc: &mut [f32], scalar_w: &[f32], h1: usize, xs: &[f32], rows: &[i16], inv_scale: f32, c: usize) {
-    let mut o = [0f32; L];
-    o.copy_from_slice(&acc[c..c + L]);
-    for (s, &x) in xs.iter().enumerate() {
-        let w = &scalar_w[s * h1 + c..][..L];
-        for l in 0..L {
-            o[l] += w[l] * x;
+unsafe fn dense_block<const K: usize>(hidden: *mut f32, w2: *const f32, h2: usize, vals: *const f32, live: &[u64]) {
+    unsafe {
+        let mut o = [_mm256_setzero_ps(); K];
+        for k in 0..K {
+            o[k] = _mm256_loadu_ps(hidden.add(8 * k));
+        }
+        for (word, &bits) in live.iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let i = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let a = _mm256_set1_ps(*vals.add(i));
+                for k in 0..K {
+                    o[k] = _mm256_add_ps(o[k], _mm256_mul_ps(a, _mm256_loadu_ps(w2.add(i * h2 + 8 * k))));
+                }
+            }
+        }
+        for k in 0..K {
+            _mm256_storeu_ps(hidden.add(8 * k), o[k]);
         }
     }
-    for l in 0..L {
-        o[l] += rows[c + l] as f32 * inv_scale;
-    }
-    acc[c..c + L].copy_from_slice(&o);
-}
-
-/// `hidden[c..c + L] += vals[k] * w2[ids[k] * h2 + c..]` for every k in order: each output is the same sequence of operations as a unit-by-unit
-/// loop, with the L outputs kept in registers.
-#[inline(always)]
-fn dense_block<const L: usize>(hidden: &mut [f32], w2: &[f32], h2: usize, ids: &[u16], vals: &[f32], c: usize) {
-    let mut o = [0f32; L];
-    o.copy_from_slice(&hidden[c..c + L]);
-    for (&i, &a) in ids.iter().zip(vals) {
-        let w = &w2[i as usize * h2 + c..][..L];
-        for l in 0..L {
-            o[l] += a * w[l];
-        }
-    }
-    hidden[c..c + L].copy_from_slice(&o);
 }
 
 /// Sums the rows `feats` of `w1` (each `stride` long) into `out`, a block of columns at a time so that the sums stay in registers while every row
 /// is read once. The sums are 16-bit wrapping adds, so the order does not matter and the result is the one a row-by-row sum gives.
+///
+/// # Safety
+/// Every feature must be a row of `w1`: `(f + 1) * stride <= w1.len()`.
 #[inline(always)]
-fn sum_rows(w1: &[i16], feats: &[u16], stride: usize, out: &mut [MaybeUninit<i16>]) {
+unsafe fn sum_rows(w1: &[i16], feats: &[u16], stride: usize, out: &mut [MaybeUninit<i16>]) {
     #[inline(always)]
-    fn block<const L: usize>(w1: &[i16], feats: &[u16], stride: usize, c: usize, out: &mut [MaybeUninit<i16>]) {
+    unsafe fn block<const L: usize>(w1: &[i16], feats: &[u16], stride: usize, c: usize, out: &mut [MaybeUninit<i16>]) {
         let mut a = [0i16; L];
         for &f in feats {
-            let row = &w1[f as usize * stride + c..][..L];
+            debug_assert!((f as usize + 1) * stride <= w1.len());
+            // SAFETY: the caller's promise, and c + L <= stride.
+            let row = unsafe { &*(w1.as_ptr().add(f as usize * stride + c) as *const [i16; L]) };
             for l in 0..L {
                 a[l] = a[l].wrapping_add(row[l]);
             }
@@ -409,32 +411,17 @@ fn sum_rows(w1: &[i16], feats: &[u16], stride: usize, out: &mut [MaybeUninit<i16
         }
     }
     let mut c = 0;
-    while c + 64 <= stride {
-        block::<64>(w1, feats, stride, c, out);
-        c += 64;
+    // SAFETY: passed on from the caller; a block never leaves the row.
+    unsafe {
+        while c + 64 <= stride {
+            block::<64>(w1, feats, stride, c, out);
+            c += 64;
+        }
+        while c + 8 <= stride {
+            block::<8>(w1, feats, stride, c, out);
+            c += 8;
+        }
     }
-    while c + 16 <= stride {
-        block::<16>(w1, feats, stride, c, out);
-        c += 16;
-    }
-    while c + 8 <= stride {
-        block::<8>(w1, feats, stride, c, out);
-        c += 8;
-    }
-    while c < stride {
-        block::<1>(w1, feats, stride, c, out);
-        c += 1;
-    }
-}
-
-/// The same function compiled for AVX2 (every sum below is element by element in a fixed order, so the result is the same as without).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn forward_avx2<const W: usize, const N: usize>(
-    net: &Net, grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState, v: &VoronoiResult, mine: &BitBoard<W, N>, theirs: &BitBoard<W, N>, hand: i32,
-) -> f32 {
-    net.forward_impl(grid, me, enemy, v, mine, theirs, hand)
 }
 
 impl Net {
@@ -443,22 +430,7 @@ impl Net {
     fn forward<const W: usize, const N: usize>(
         &self, grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState, v: &VoronoiResult, mine: &BitBoard<W, N>, theirs: &BitBoard<W, N>, hand: i32,
     ) -> f32 {
-        #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: the CPU has AVX2.
-            return unsafe { forward_avx2(self, grid, me, enemy, v, mine, theirs, hand) };
-        }
-        self.forward_impl(grid, me, enemy, v, mine, theirs, hand)
-    }
-
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn forward_impl<const W: usize, const N: usize>(
-        &self, grid: &Grid<W, N>, me: &AgentState, enemy: &AgentState, v: &VoronoiResult, mine: &BitBoard<W, N>, theirs: &BitBoard<W, N>, hand: i32,
-    ) -> f32 {
         let (h1, n) = (self.h1, (self.w * self.h) as usize);
-        let mut acc = [MaybeUninit::<f32>::uninit(); MAX_H1];
-        let acc = start_with(&mut acc, &self.b1);
         // The active features (rows of w1) are listed first and summed afterwards.
         let mut feats = [MaybeUninit::<u16>::uninit(); MAX_FEATS];
         let mut nf = 0usize;
@@ -499,13 +471,18 @@ impl Net {
                 word &= word - 1;
             }
         }
-        // Territory, a tile of 4 cells at a time; a tile with no cell set is not added (counted without a branch: it is unpredictable).
+        // Territory, a tile of 4 cells at a time: only the tiles with a cell set are visited.
         for (slot, bits) in [(0usize, mine), (1, theirs)] {
             let first = self.tile_base + slot * self.tile_groups * 16;
-            for g in 0..self.tile_groups {
-                let pattern = ((bits.words[g >> 4] >> ((g & 15) * 4)) & 0xF) as usize;
-                feats[nf].write((first + g * 16 + pattern) as u16);
-                nf += (pattern != 0) as usize;
+            for (i, &word) in bits.words.iter().enumerate().take(n.div_ceil(64)) {
+                let mut any = (word | word >> 1 | word >> 2 | word >> 3) & 0x1111_1111_1111_1111;
+                while any != 0 {
+                    let at = any.trailing_zeros();
+                    any &= any - 1;
+                    let pattern = ((word >> at) & 0xF) as usize;
+                    feats[nf].write((first + (i * 16 + at as usize / 4) * 16 + pattern) as u16);
+                    nf += 1;
+                }
             }
         }
         let mirror = if self.mirror_rows == 0 {
@@ -522,7 +499,8 @@ impl Net {
         }
         let mut rows = [MaybeUninit::<i16>::uninit(); MAX_H1];
         let table = if self.mirror_rows == 0 { &self.w1[..] } else { &self.w1[mirror * self.mirror_rows * h1..][..self.mirror_rows * h1] };
-        // SAFETY: feats[..nf] were written by `add` and the territory loop; sum_rows writes every element of rows[..h1].
+        // SAFETY: feats[..nf] were written by `add`, the territory loop and `near_features`, each a row of the table; sum_rows writes every
+        // element of rows[..h1].
         let rows = unsafe {
             sum_rows(table, init(&feats, nf), h1, &mut rows[..h1]);
             init(&rows, h1)
@@ -545,22 +523,6 @@ impl Net {
             if self.pure { 0.0 } else { (hand as f32 / UNIT_SCALE).clamp(-6.0, 6.0) / 6.0 },
             grid.food.count_ones() as f32 / 10.0,
         ];
-        // Per unit: the bias, then the dense numbers in order, then the sparse part (the same sequence of operations as always), a block of units at a time.
-        let inv_scale = 1.0 / self.w1_scale;
-        let xs = &scalars[..];
-        let mut c = 0;
-        while c + 32 <= h1 {
-            first_block::<32>(acc, &self.scalar_w, h1, xs, rows, inv_scale, c);
-            c += 32;
-        }
-        while c + 16 <= h1 {
-            first_block::<16>(acc, &self.scalar_w, h1, xs, rows, inv_scale, c);
-            c += 16;
-        }
-        while c + 8 <= h1 {
-            first_block::<8>(acc, &self.scalar_w, h1, xs, rows, inv_scale, c);
-            c += 8;
-        }
         // The bucket picks the upper layers.
         let total = me.body.len() as i32 + enemy.body.len() as i32;
         let mut bk = self.edges.iter().filter(|&&e| total >= e).count();
@@ -569,39 +531,55 @@ impl Net {
             bk = bk * 2 + (((a.x - b.x).abs() + (a.y - b.y).abs()) <= self.contact) as usize;
         }
         let h2 = self.h2;
+        let (b1, scalar_w) = (&self.b1[..h1], &self.scalar_w[..N_SCALARS * h1]);
+        let w2 = &self.w2[bk * h1 * h2..(bk + 1) * h1 * h2];
+        let w3 = &self.w3[bk * h2..(bk + 1) * h2];
         let mut hidden = [MaybeUninit::<f32>::uninit(); MAX_H2];
         let hidden = start_with(&mut hidden, &self.b2[bk * h2..(bk + 1) * h2]);
-        let w2 = &self.w2[bk * h1 * h2..(bk + 1) * h1 * h2];
-        // The units that are not zero, in order (no branch on the value: it is unpredictable), then every output summed over them in registers.
-        let mut ids = [MaybeUninit::<u16>::uninit(); MAX_H1];
         let mut vals = [MaybeUninit::<f32>::uninit(); MAX_H1];
-        let mut m = 0;
-        for (i, a) in acc.iter().enumerate() {
-            let a = a.clamp(0.0, 1.0);
-            ids[m].write(i as u16);
-            vals[m].write(a);
-            m += (a != 0.0) as usize;
+        let mut live = [0u64; MAX_H1 / 64];
+        // SAFETY: AVX2 is there (see voronoi.rs); h1 and h2 are multiples of 8 (checked when the net was loaded) and every slice has the
+        // length the offsets below stay inside.
+        unsafe {
+            let (zero, one) = (_mm256_setzero_ps(), _mm256_set1_ps(1.0));
+            let inv_scale = _mm256_set1_ps(1.0 / self.w1_scale);
+            // The first layer, 8 units at a time: the bias, the dense numbers in order, the sparse part, then clipped to 0..1.
+            let vals = vals.as_mut_ptr() as *mut f32;
+            for c in (0..h1).step_by(8) {
+                let mut a = _mm256_loadu_ps(b1.as_ptr().add(c));
+                for (s, &x) in scalars.iter().enumerate() {
+                    let w = _mm256_loadu_ps(scalar_w.as_ptr().add(s * h1 + c));
+                    a = _mm256_add_ps(a, _mm256_mul_ps(w, _mm256_set1_ps(x)));
+                }
+                let sparse = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_loadu_si128(rows.as_ptr().add(c) as *const __m128i)));
+                a = _mm256_add_ps(a, _mm256_mul_ps(sparse, inv_scale));
+                a = _mm256_min_ps(_mm256_max_ps(a, zero), one);
+                _mm256_storeu_ps(vals.add(c), a);
+                // Only the units that are not zero feed the next layer.
+                live[c / 64] |= (_mm256_movemask_ps(_mm256_cmp_ps::<_CMP_NEQ_OQ>(a, zero)) as u64) << (c % 64);
+            }
+            let live = &live[..h1.div_ceil(64)];
+            let mut c = 0;
+            while c + 32 <= h2 {
+                dense_block::<4>(hidden.as_mut_ptr().add(c), w2.as_ptr().add(c), h2, vals, live);
+                c += 32;
+            }
+            while c < h2 {
+                dense_block::<1>(hidden.as_mut_ptr().add(c), w2.as_ptr().add(c), h2, vals, live);
+                c += 8;
+            }
+            // Summed in order (not across the vector), so the result is bit for bit what a unit-by-unit loop gives.
+            let mut last = [0f32; MAX_H2];
+            for c in (0..h2).step_by(8) {
+                let o = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(hidden.as_ptr().add(c)), zero), one);
+                _mm256_storeu_ps(last.as_mut_ptr().add(c), o);
+            }
+            let mut out = self.b3[bk];
+            for (o, w) in last.iter().zip(w3) {
+                out += w * o;
+            }
+            out
         }
-        // SAFETY: the first m entries were written (m <= i, so the writes above stay inside the arrays).
-        let (ids, vals) = unsafe { (init(&ids, m), init(&vals, m)) };
-        let mut c = 0;
-        while c + 32 <= h2 {
-            dense_block::<32>(hidden, w2, h2, ids, vals, c);
-            c += 32;
-        }
-        while c + 16 <= h2 {
-            dense_block::<16>(hidden, w2, h2, ids, vals, c);
-            c += 16;
-        }
-        while c + 8 <= h2 {
-            dense_block::<8>(hidden, w2, h2, ids, vals, c);
-            c += 8;
-        }
-        let mut out = self.b3[bk];
-        for (o, w) in hidden.iter().zip(&self.w3[bk * h2..(bk + 1) * h2]) {
-            out += w * o.clamp(0.0, 1.0);
-        }
-        out
     }
 }
 
