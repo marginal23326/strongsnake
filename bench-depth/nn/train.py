@@ -496,10 +496,12 @@ def main():
     ap.add_argument("--no-fast", action="store_true", help="build dense inputs in torch instead of using fastcells.c (same mathematics, several times slower)")
     ap.add_argument("--no-hand", action="store_true", help="the net is the whole eval: it is not added to the hand eval and does not get it as an input (the territory and food-turn inputs stay)")
     ap.add_argument("--square", action="store_true", help="the two upper layers get the square of every clipped number beside the number itself (Stockfish's layers do); they cost a little more per evaluation")
+    ap.add_argument("--unit-from", default="", help="with --no-hand: write the output scale (eval units per logit) of an earlier net, a tag, instead of the one fitted on this data. The eat reward is a fixed number of units, so its best value only carries over between nets of one scale. Training is unaffected")
     ap.add_argument("--seed", type=int, default=1)
     a_ = ap.parse_args()
     torch.manual_seed(a_.seed)
     np.random.seed(a_.seed)
+    assert a_.no_hand or not a_.unit_from, "--unit-from needs --no-hand: a net that corrects the hand eval is trained at the scale fitted on its data"
     w, h = map(int, a_.board.split("x"))
     n = w * h
     a_.canon = (2 if w == h else 1) if a_.canon_diag else int(a_.canon)      # 0 none, 1 the quarter, 2 the eighth (square boards)
@@ -685,7 +687,11 @@ def main():
     data = {"positions": len(a), "read": sum(c[0] for c in counts.values()), "games": games, "tree_samples": int(leaf.sum()),
             "epochs": a_.epochs, "steps": a_.epochs * steps_per_epoch, "batch": a_.batch, "peak_mb": rss_mb()[1],
             "runs": {folder: c[2] for folder, c in counts.items()}}
-    export(net, a_, w, h, a_eval, originals, va_idx, dev, batch, scale, data)
+    unit = a_eval                   # only the file's output scale: a --no-hand net trains without it
+    if a_.unit_from:
+        unit = read_net(os.path.join(os.path.dirname(os.path.abspath(__file__)), "weights", a_.unit_from, f"nn_{a_.board}.bin"))["a_eval"]
+        print(f"--unit-from {a_.unit_from}: {1 / unit:.0f} eval units per logit (this data would have given {1 / a_eval:.0f})")
+    export(net, a_, w, h, unit, originals, va_idx, dev, batch, scale, data)
 
 
 def export(net, args, w, h, a_eval, originals, va_idx, dev, batch, w1_scale, data):
