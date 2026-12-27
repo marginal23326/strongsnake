@@ -24,7 +24,7 @@ dispatches the runs and pastes the summaries back.
 | `nn/gen.py`, `resolve_data.py`, `datasets.txt` | data generation; names of data runs and their download |
 | `nn/rescore.py` | computes the hand eval of recorded positions again (`nn-train` does it before every training) |
 | `nn/score.py` | scores nets on a yardstick data set in minutes |
-| `nn/weights/<tag>/` | committed nets, used as `nn@<tag>`: `first` (the first one), `t5it2all`, `t6canon`, `t10all` (the current base) |
+| `nn/weights/<tag>/` | committed nets, used as `nn@<tag>`: `first` (the first one), `t5it2all`, `t6canon`, `t10all`, `t11fresh`, `t15pure`, `t17sq` (the current base) |
 | `spsa.py`, `tune/` | tunes eval weights on game results (`spsa.yml` applies `patches/eval.patch` first) |
 
 Workflows (`.github/workflows/`): `nn-data` (positions) -> `nn-exp` (= `nn-train` + `bench-depth`); `nn-score`, `cost-diag`, `spsa`.
@@ -94,6 +94,9 @@ Net training, Elo against `t5it2all` at depth 4 (all / 11x11 / 16x9), 2026-12; a
   weights tuned without a net (eat reward 7 times larger) lost over 100 Elo on 11x11 under a net trained on them, mostly through this.
 - With `t11fresh`'s data (6 epochs): `--no-hand`, the net as the whole eval, +12 on 11x11 and +5 on 9x9; its eat reward is not tuned
   yet. 3 epochs instead of 6: -2 and -5.
+- `t15pure` (the `--no-hand` net) against the engine without a net: +320 at equal depth 4; with the net at a `5~6` mix against depth 6,
+  +208 (11x11 +341, 9x9 +187). Its eat reward: 11x11 lost 6 at both 15 and 70 percent; 9x9 was level at 100 and lost 18 at 230. Kept.
+- `--square` on top of `--no-hand` (`t17sq`): +12 on 11x11, +15 on 9x9 at equal depth. Adopted: the `nn-exp` defaults train this way.
 - The hand eval a net was trained on must be the one it runs with: other eval weights under `t6canon` lost 119.
 - The best values of `--lr`, `--lam`, `--label-temp`, `--buckets`, `--contact`, `--tree-keep` are noted in `train.py --help`.
 - Depth-3 self-play added to the data: 16x9 +21, 11x11 -11.

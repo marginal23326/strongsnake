@@ -12,7 +12,7 @@ on:
         default: ""
       engine:
         description: "Engine variant that plays and labels (bench-depth/prepare.py)"
-        default: "nn@t10all"
+        default: "nn@t17sq"
       boards:
         description: "Comma-separated boards; workers cycle through them"
         default: "11x11,9x9"
