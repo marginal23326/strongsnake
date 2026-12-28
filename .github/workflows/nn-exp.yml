@@ -15,7 +15,7 @@ on:
         required: true
       train_args:
         description: "Extra train.py options, as on a command line"
-        default: "--canon-diag --near 3 --no-hand --square"
+        default: "--canon-diag --near 3 --square --unit-from t17sq"
       base:
         description: "Side B of the bench"
         default: "none"

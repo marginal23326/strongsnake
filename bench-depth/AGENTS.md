@@ -24,7 +24,7 @@ dispatches the runs and pastes the summaries back.
 | `nn/gen.py`, `resolve_data.py`, `datasets.txt` | data generation; names of data runs and their download |
 | `nn/rescore.py` | computes the hand eval of recorded positions again (`nn-train` does it before every training) |
 | `nn/score.py` | scores nets on a yardstick data set in minutes |
-| `nn/weights/<tag>/` | committed nets, used as `nn@<tag>`: `t17sq` (its 11x11 net is the engine's), `t19new` (its 9x9 net is) |
+| `nn/weights/<tag>/` | committed nets, used as `nn@<tag>`. The engine carries `t24mix`'s 11x11 net and `t22c25`'s 9x9 net; `t19new` is the screening base |
 
 Workflows (`.github/workflows/`): `nn-data` (positions) -> `nn-exp` (= `nn-train` + `bench-depth`); `nn-score`, `cost-diag`.
 `trainer.yml` belongs to the engine's own trainer (`src/services/trainer`), not to this folder.
@@ -108,6 +108,11 @@ Net training, Elo against `t5it2all` at depth 4 (all / 11x11 / 16x9), 2026-12; a
   9x9, -35 on 11x11 (`t19new`). The old 9x9 data had been played by the hand eval (its engine had no 9x9 net), the old 11x11 data by a
   net. Who plays the games counts for far more than how many positions there are. `g17e0 g17n9` with `t19new` as the base is the
   cheap screening setup (about 35 minutes of training a board).
+- `--score-cut`, `g17e0 g17n9` against `t19new` (cut 1e6), 11x11 / 9x9: 5e5 +30 / +10, 2.5e5 -10 / +35, 1.5e5 -140 / +11. Made the
+  default per board. The cut is in eval units, so what it means depends on how sure the net that labelled the data is: data from a
+  net trained with these cuts has smaller scores, and the values need checking again on it.
+- `d11e0 g17e0` with the cut at 5e5 (`t24mix`, 62.6M) against `t17sq` (82M): +46 on 11x11. At equal size (18.9M), old `d11e` data lost
+  17 to fresh `g17e0`.
 
 Search and eval (Elo against the engine of that day):
 

@@ -496,9 +496,11 @@ def main():
     ap.add_argument("--no-hand", action="store_true", help="no effect: every net is the whole eval now (kept so that old commands run)")
     ap.add_argument("--square", action="store_true", help="the two upper layers get the square of every clipped number beside the number itself (Stockfish's layers do); they cost a little more per evaluation")
     ap.add_argument("--unit-from", default="", help="write the output scale (eval units per logit) of an earlier net, a tag, instead of the one fitted on this data. The eat reward is a fixed number of units, so its best value only carries over between nets of one scale. Training is unaffected")
-    ap.add_argument("--score-cut", type=float, default=1e6, help="the teacher's score is cut off at this many eval units before it becomes a target, so it sets how certain a decided position is labelled (1e6 is about 0.85 on 11x11; labelling forced results as certain lost 85 Elo there)")
+    ap.add_argument("--score-cut", type=float, help="the teacher's score is cut off at this many eval units before it becomes a target, so it sets how certain a confident position is labelled. Default 5e5 on 11x11 and 2.5e5 on 9x9, the best of 1.5e5, 2.5e5, 5e5 and 1e6 (both label such a position about 0.7)")
     ap.add_argument("--seed", type=int, default=1)
     a_ = ap.parse_args()
+    if a_.score_cut is None:
+        a_.score_cut = 2.5e5 if a_.board == "9x9" else 5e5
     torch.manual_seed(a_.seed)
     np.random.seed(a_.seed)
     w, h = map(int, a_.board.split("x"))
