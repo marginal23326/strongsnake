@@ -103,7 +103,7 @@ Net training, Elo against `t5it2all` at depth 4 (all / 11x11 / 16x9), 2026-12; a
 - The best values of `--lr`, `--lam`, `--label-temp`, `--buckets`, `--contact`, `--tree-keep` are noted in `train.py --help`.
 - Depth-3 self-play added to the data: 16x9 +21, 11x11 -11.
 - Labelling forced wins and losses as certain (1 and 0), though the game ends that way about 98 times in 100: -85 on 11x11, -30 on
-  9x9 against `t17sq`. Removed. How certain a decided position is labelled matters a lot; `--score-cut` sets it.
+  9x9 against `t17sq`. Removed. How certain a decided position is labelled matters a lot; `--certain` sets it.
 - Fresh data from `t17sq` (`g17e0 g17n9`, 18.9M 11x11 and 18.1M 9x9 positions used) against `t17sq` itself (82M and 58M): +94 on
   9x9, -35 on 11x11 (`t19new`). The old 9x9 data had been played by the hand eval (its engine had no 9x9 net), the old 11x11 data by a
   net. Who plays the games counts for far more than how many positions there are. `g17e0 g17n9` with `t19new` as the base is the
@@ -111,6 +111,9 @@ Net training, Elo against `t5it2all` at depth 4 (all / 11x11 / 16x9), 2026-12; a
 - `--score-cut`, `g17e0 g17n9` against `t19new` (cut 1e6), 11x11 / 9x9: 5e5 +30 / +10, 2.5e5 -10 / +35, 1.5e5 -140 / +11. Made the
   default per board. The cut is in eval units, so what it means depends on how sure the net that labelled the data is: data from a
   net trained with these cuts has smaller scores, and the values need checking again on it.
+- The cut is now `--certain` (the probability a teacher's score may reach, fitted scale per data folder): 0.71 on 11x11 and 0.75 on 9x9
+  are what the best cuts came to on `g17`. Nets trained with them are only a little differently scaled (11x11 about a third surer per unit,
+  9x9 the same).
 - `d11e0 g17e0` with the cut at 5e5 (`t24mix`, 62.6M) against `t17sq` (82M): +46 on 11x11. At equal size (18.9M), old `d11e` data lost
   17 to fresh `g17e0`.
 - Eat reward on the `--score-cut` nets (`t24mix`, `t22c25`), against 35 / 160 percent: 20 / 90 gave +6 on 11x11 and +14 on 9x9,

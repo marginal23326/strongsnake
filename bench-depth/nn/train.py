@@ -496,11 +496,12 @@ def main():
     ap.add_argument("--no-hand", action="store_true", help="no effect: every net is the whole eval now (kept so that old commands run)")
     ap.add_argument("--square", action="store_true", help="the two upper layers get the square of every clipped number beside the number itself (Stockfish's layers do); they cost a little more per evaluation")
     ap.add_argument("--unit-from", default="", help="write the output scale (eval units per logit) of an earlier net, a tag, instead of the one fitted on this data. The eat reward is a fixed number of units, so its best value only carries over between nets of one scale. Training is unaffected")
-    ap.add_argument("--score-cut", type=float, help="the teacher's score is cut off at this many eval units before it becomes a target, so it sets how certain a confident position is labelled. Default 5e5 on 11x11 and 2.5e5 on 9x9, the best of 1.5e5, 2.5e5, 5e5 and 1e6 (both label such a position about 0.7)")
+    ap.add_argument("--certain", type=float, help="the most certain a teacher's score may make a target: its probability is cut off at this and at 1 minus this. Default 0.71 on 11x11, 0.75 on 9x9. The logit scale behind the probability is fitted on each data folder by itself, so this means the same whatever net labelled the data")
     ap.add_argument("--seed", type=int, default=1)
     a_ = ap.parse_args()
-    if a_.score_cut is None:
-        a_.score_cut = 2.5e5 if a_.board == "9x9" else 5e5
+    if a_.certain is None:
+        a_.certain = 0.75 if a_.board == "9x9" else 0.71
+    assert 0.5 < a_.certain < 1, "--certain is a probability above 0.5 and below 1"
     torch.manual_seed(a_.seed)
     np.random.seed(a_.seed)
     w, h = map(int, a_.board.split("x"))
@@ -626,8 +627,19 @@ def main():
         for key, v in res.items():
             print(f"| {key} | " + " | ".join(f"{x:.4f}" for x in v) + " |")
 
-    teach_scale = a_teach if a_.label_temp == 1.0 else a_teach * a_.label_temp
-    print(f"targets: teacher logit per eval unit {a_teach:.3g} x label temperature {a_.label_temp}")
+    # The teacher's scores are in the units of whatever eval labelled them, and nets of different make are differently sure of themselves,
+    # so every data folder gets the scale that fits its own results. `load` keeps the folders' positions together and in the order of `counts`.
+    folder = np.repeat(np.arange(len(counts), dtype=np.int16), [c[2] for c in counts.values()])
+    assert len(folder) == len(a)
+    scales = []
+    for k, name in enumerate(counts):
+        mine = torch.as_tensor(folder[pr] == k, device=dev)
+        scales.append(fit_scale(te[mine], z[mine]) if len(counts) > 1 else a_teach)
+        print(f"targets: data folder {name}: teacher logit per eval unit {scales[-1]:.3g}")
+    print(f"targets: x label temperature {a_.label_temp}, no more certain than {a_.certain}")
+    teach_scale = torch.tensor(scales, dtype=torch.float32, device=dev) * a_.label_temp
+    bound = math.log(a_.certain / (1 - a_.certain))
+    folder = torch.as_tensor(folder, device=dev)
     report(validate(net), "validation before training" + (" (the net given by --init)" if start else " (the net outputs 0)"))
     best, best_state = 1e9, None
     t_run = time.time()
@@ -644,7 +656,8 @@ def main():
             x, sc, z, ev, sd, te, _ = batch(idx, p, flip)
             if a_.label == "score":
                 te = torch.where(leaf_t[torch.as_tensor(idx, device=dev)], te, sd)
-            teach = torch.sigmoid(teach_scale * te.clamp(-a_.score_cut, a_.score_cut))
+            scale_here = teach_scale[folder[torch.as_tensor(idx, device=dev)].long()]
+            teach = torch.sigmoid((scale_here * te).clamp(-bound, bound))
             lam = a_.lam * (1.0 - leaf_t[torch.as_tensor(idx, device=dev)].float())      # a tree sample has no result of its own: the teacher alone
             target = lam * z + (1 - lam) * teach
             logit = net(x, sc)
