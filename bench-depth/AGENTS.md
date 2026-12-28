@@ -24,7 +24,7 @@ dispatches the runs and pastes the summaries back.
 | `nn/gen.py`, `resolve_data.py`, `datasets.txt` | data generation; names of data runs and their download |
 | `nn/rescore.py` | computes the hand eval of recorded positions again (`nn-train` does it before every training) |
 | `nn/score.py` | scores nets on a yardstick data set in minutes |
-| `nn/weights/<tag>/` | committed nets, used as `nn@<tag>`. The engine carries `t24mix`'s 11x11 net and `t22c25`'s 9x9 net; `t19new` is the screening base |
+| `nn/weights/<tag>/` | committed nets, used as `nn@<tag>`. The engine carries `t26big`'s 11x11 net and `t25n9`'s 9x9 net; `t19new` is the screening base |
 
 Workflows (`.github/workflows/`): `nn-data` (positions) -> `nn-exp` (= `nn-train` + `bench-depth`); `nn-score`, `cost-diag`.
 `trainer.yml` belongs to the engine's own trainer (`src/services/trainer`), not to this folder.
@@ -113,6 +113,10 @@ Net training, Elo against `t5it2all` at depth 4 (all / 11x11 / 16x9), 2026-12; a
   net trained with these cuts has smaller scores, and the values need checking again on it.
 - `d11e0 g17e0` with the cut at 5e5 (`t24mix`, 62.6M) against `t17sq` (82M): +46 on 11x11. At equal size (18.9M), old `d11e` data lost
   17 to fresh `g17e0`.
+- Eat reward on the `--score-cut` nets (`t24mix`, `t22c25`), against 35 / 160 percent: 20 / 90 gave +6 on 11x11 and +14 on 9x9,
+  60 / 240 lost 16 and 26. Now 20 / 90.
+- More fresh data: `t25n9` (`g17n9 g19n9`, 78M) +36 on 9x9 over `t22c25` (18M); `t26big` (`g19e0 g17e0`, 76M) +7 on 11x11 over
+  `t24mix` (`d11e0 g17e0`, 63M).
 
 Search and eval (Elo against the engine of that day):
 
