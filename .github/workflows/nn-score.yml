@@ -1,6 +1,6 @@
 # Scores nets on a yardstick (bench-depth/nn/score.py): an nn-data run with a deeper teacher that no net is trained on. Minutes instead of a bench.
 #   gh workflow run nn-score.yml -R <repo> -f data=yard -f nets="t6canon t9a t9b"
-# A net is a committed folder bench-depth/nn/weights/<tag>/, or one that an nn-exp run of that name made. The first one is the reference.
+# A net is the one an nn-exp run of that name made (or a folder bench-depth/nn/weights/<tag>/, if there is one). The first is the reference.
 name: nn-score
 run-name: score ${{ inputs.data }} | ${{ inputs.nets }}
 
@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        board: ["11x11", "16x9"]
+        board: ["11x11", "9x9"]
     env:
       GH_TOKEN: ${{ github.token }}
       NETS: ${{ inputs.nets }}

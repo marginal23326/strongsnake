@@ -19,12 +19,12 @@ dispatches the runs and pastes the summaries back.
 | `harness/` | the Rust program: `match` (play), `gen` (training data), `cost` (nodes and ns per node). `key=value` arguments, see `src/main.rs` |
 | `run.py` | runs `match` workers, and turns their `PAIR` lines into the summary tables |
 | `patches/` | variants that are more than a constant: `patches/<name>.patch` is the variant `<name>` |
-| `../crates/snake-ai/src/nn.rs`, `../crates/snake-ai/nets/` | the engine's eval on boards with a net, and the nets. `prepare.py` swaps the nets for `nn@<tag>` |
+| `../crates/snake-ai/src/nn.rs`, `../crates/snake-ai/nets/` | the engine's eval on boards with a net, and the nets (`t27e` 11x11, `t28n9` 9x9). `prepare.py` swaps the nets for `nn@<tag>` |
 | `nn/train.py`, `fastcells.{py,c}` | the trainer. The features are defined in all of `nn.rs`, `train.py` and `fastcells.c`: change them together |
 | `nn/gen.py`, `resolve_data.py`, `datasets.txt` | data generation; names of data runs and their download |
 | `nn/rescore.py` | computes the hand eval of recorded positions again (`nn-train` does it before every training) |
 | `nn/score.py` | scores nets on a yardstick data set in minutes |
-| `nn/weights/<tag>/` | committed nets, used as `nn@<tag>`. The engine carries `t27e`'s 11x11 net and `t28n9`'s 9x9 net; `t19new` is the screening base |
+| `nn/weights/<tag>/` | trial nets, used as `nn@<tag>`; none are committed (an `nn-exp` run keeps its net as an artifact) |
 
 Workflows (`.github/workflows/`): `nn-data` (positions) -> `nn-exp` (= `nn-train` + `bench-depth`); `nn-score`, `cost-diag`.
 `trainer.yml` belongs to the engine's own trainer (`src/services/trainer`), not to this folder.
@@ -38,14 +38,14 @@ gh workflow run bench-depth.yml -R $repo -f depth=5 -f cand=const_CONTACT_DISTAN
 # data (the defaults are the current recipe), then a net trained on named data and benched against the base
 gh workflow run nn-data.yml -R $repo -f name=sh9 -f boards=9x9
 gh workflow run nn-exp.yml -R $repo -f name=t9a -f data="std sh9" -f train_args="--near 3"
-# keep a net that won (then commit its folder)
+# adopt a net that won (then commit crates/snake-ai/nets)
 .\bench-depth\nn\keep.ps1 t9a
 ```
 
 Smoke test locally (Linux, seconds):
 
 ```bash
-cd bench-depth && CAND=nn@t17sq python3 prepare.py && cargo build --release --manifest-path harness/Cargo.toml
+cd bench-depth && python3 prepare.py && cargo build --release --manifest-path harness/Cargo.toml
 ./harness/target/release/harness match seed=1 pairs=2 board=11x11 turns=1500 a=cand:3 b=base:3 secs=60
 (cd cand && cargo test --release -p snake-ai-cand nn)     # parity: the engine computes what train.py computed (the nets' .test files)
 ```
@@ -66,7 +66,7 @@ cd bench-depth && CAND=nn@t17sq python3 prepare.py && cargo build --release --ma
 - GitHub deletes artifacts (the training data) after 90 days by default. Data that matters has to be kept elsewhere or made again.
 - Seeds differ by data run number, and `train.py` drops repeated positions.
 - The teacher's score is a leaf eval plus the eat rewards on its line (`teacher_eat`).
-- When another net wins: copy its `.bin` and `.test` files into `crates/snake-ai/nets/`. The defaults of `nn-exp` `base` and `nn-data`
+- When another net wins: `nn/keep.ps1 <name>` copies its `.bin` and `.test` files into `crates/snake-ai/nets/`. The defaults of `nn-exp` `base` and `nn-data`
   `engine` are `none`, the engine as it is, so nothing else changes; a data run's commit says which nets played it.
 - A running or queued workflow uses the commit it was dispatched at, so changing `main` does not disturb it.
 
@@ -123,6 +123,10 @@ Net training, Elo against `t5it2all` at depth 4 (all / 11x11 / 16x9), 2026-12; a
 - Eat reward again, against 20 / 90, 11x11 / 9x9: 0 / 0 +5 / -5, 5 / 25 +5 / +9, 10 / 50 +10 / +11. Now 10 / 40.
 - Next round of fresh data: `t27e` (`g19e0 g21e0`) +7 on 11x11, `t28n9` (`g19n9 g21n9`, subsample 0.65) +14 on 9x9, each against the
   net before at about the same number of positions. The gains from new data are getting smaller.
+- First layer of 128 (`t29h128` 9x9, `t31h128` 11x11): +21 on 9x9 at equal depth; at equal time (`5~6` against 6) +4 on 9x9 and
+  +8.5 on 11x11. Not adopted: small, and every evaluation costs about twice as much.
+- Half of `t27e`'s positions (`--thin 0.5`): -21. On 11x11 more positions still help, and the full set is close to the runner's memory.
+- The committed trial nets were deleted when the net work wound down; git history has them. Tags above are `nn-exp` runs.
 
 Search and eval (Elo against the engine of that day):
 

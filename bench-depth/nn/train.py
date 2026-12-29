@@ -495,7 +495,7 @@ def main():
     ap.add_argument("--no-fast", action="store_true", help="build dense inputs in torch instead of using fastcells.c (same mathematics, several times slower)")
     ap.add_argument("--no-hand", action="store_true", help="no effect: every net is the whole eval now (kept so that old commands run)")
     ap.add_argument("--square", action="store_true", help="the two upper layers get the square of every clipped number beside the number itself (Stockfish's layers do); they cost a little more per evaluation")
-    ap.add_argument("--unit-from", default="", help="write the output scale (eval units per logit) of an earlier net, a tag, instead of the one fitted on this data. The eat reward is a fixed number of units, so its best value only carries over between nets of one scale. Training is unaffected")
+    ap.add_argument("--unit-from", default="", help="where the output scale (eval units per logit) written into the net file comes from. By default the engine's net for this board (crates/snake-ai/nets): the eat reward is a fixed number of units, so its value only carries over between nets of one scale. A tag or a .bin file takes that net's scale; `fit` the one fitted on this data, which is also used for a board the engine has no net for. Training is unaffected")
     ap.add_argument("--certain", type=float, help="the most certain a teacher's score may make a target: its probability is cut off at this and at 1 minus this. Default 0.71 on 11x11, 0.75 on 9x9. The logit scale behind the probability is fitted on each data folder by itself, so this means the same whatever net labelled the data")
     ap.add_argument("--seed", type=int, default=1)
     a_ = ap.parse_args()
@@ -582,6 +582,14 @@ def main():
         edges, a_eval = start["edges"], start["a_eval"]          # its output is at its own scale
         a_.buckets = len(edges) + 1
         print(f"--init {a_.init}: continuing that net; logit per eval unit {a_eval:.3g}, lengths cut at {edges}")
+    # The output scale of the net file, read now so that a wrong name fails before the training and not after it. Training does not use it.
+    here = os.path.dirname(os.path.abspath(__file__))
+    unit, source = None, a_.unit_from
+    if not source:
+        engine = os.path.join(here, "..", "..", "crates", "snake-ai", "nets", f"nn_{a_.board}.bin")
+        source = engine if os.path.exists(engine) else "fit"
+    if source != "fit":
+        unit = read_net(source if source.endswith(".bin") else os.path.join(here, "weights", source, f"nn_{a_.board}.bin"))["a_eval"]
     assert 0 <= a_.contact < 64, "--contact is at most 63"
     assert (a_.buckets if a_.buckets > 1 else 1) * (2 if a_.contact else 1) <= 16, "the engine has room for 16 buckets"
     if a_.contact:
@@ -700,10 +708,10 @@ def main():
     data = {"positions": len(a), "read": sum(c[0] for c in counts.values()), "games": games, "tree_samples": int(leaf.sum()),
             "epochs": a_.epochs, "steps": a_.epochs * steps_per_epoch, "batch": a_.batch, "peak_mb": rss_mb()[1],
             "runs": {folder: c[2] for folder, c in counts.items()}}
-    unit = a_eval                   # only the file's output scale: training does not use it
-    if a_.unit_from:
-        unit = read_net(os.path.join(os.path.dirname(os.path.abspath(__file__)), "weights", a_.unit_from, f"nn_{a_.board}.bin"))["a_eval"]
-        print(f"--unit-from {a_.unit_from}: {1 / unit:.0f} eval units per logit (this data would have given {1 / a_eval:.0f})")
+    if unit is None:
+        unit = a_eval
+    else:
+        print(f"--unit-from {a_.unit_from or 'the engine net'}: {1 / unit:.0f} eval units per logit (this data would have given {1 / a_eval:.0f})")
     export(net, a_, w, h, unit, originals, va_idx, dev, batch, scale, data)
 
 

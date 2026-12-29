@@ -1,1 +1,0 @@
-{"board": "11x11", "canon": 2, "near": 3, "buckets": 8, "contact": 2, "hidden": 64, "eval_per_logit": 495383.125, "test_positions": 64, "data": {"positions": 78258344, "read": 103449226, "games": 2023000, "tree_samples": 25190214, "epochs": 6, "steps": 55020, "batch": 16384, "peak_mb": 15186, "runs": {"52174401341": 57427722, "52262201770": 20830622}}}
