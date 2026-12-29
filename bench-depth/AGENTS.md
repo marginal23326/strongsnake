@@ -24,7 +24,7 @@ dispatches the runs and pastes the summaries back.
 | `nn/gen.py`, `resolve_data.py`, `datasets.txt` | data generation; names of data runs and their download |
 | `nn/rescore.py` | computes the hand eval of recorded positions again (`nn-train` does it before every training) |
 | `nn/score.py` | scores nets on a yardstick data set in minutes |
-| `nn/weights/<tag>/` | committed nets, used as `nn@<tag>`. The engine carries `t26big`'s 11x11 net and `t25n9`'s 9x9 net; `t19new` is the screening base |
+| `nn/weights/<tag>/` | committed nets, used as `nn@<tag>`. The engine carries `t27e`'s 11x11 net and `t28n9`'s 9x9 net; `t19new` is the screening base |
 
 Workflows (`.github/workflows/`): `nn-data` (positions) -> `nn-exp` (= `nn-train` + `bench-depth`); `nn-score`, `cost-diag`.
 `trainer.yml` belongs to the engine's own trainer (`src/services/trainer`), not to this folder.
@@ -120,6 +120,9 @@ Net training, Elo against `t5it2all` at depth 4 (all / 11x11 / 16x9), 2026-12; a
   60 / 240 lost 16 and 26. Now 20 / 90.
 - More fresh data: `t25n9` (`g17n9 g19n9`, 78M) +36 on 9x9 over `t22c25` (18M); `t26big` (`g19e0 g17e0`, 76M) +7 on 11x11 over
   `t24mix` (`d11e0 g17e0`, 63M).
+- Eat reward again, against 20 / 90, 11x11 / 9x9: 0 / 0 +5 / -5, 5 / 25 +5 / +9, 10 / 50 +10 / +11. Now 10 / 40.
+- Next round of fresh data: `t27e` (`g19e0 g21e0`) +7 on 11x11, `t28n9` (`g19n9 g21n9`, subsample 0.65) +14 on 9x9, each against the
+  net before at about the same number of positions. The gains from new data are getting smaller.
 
 Search and eval (Elo against the engine of that day):
 

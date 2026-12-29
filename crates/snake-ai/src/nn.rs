@@ -37,9 +37,10 @@ const NN_CAP_LOGITS: f32 = 12.0;
 
 /// The eat reward on a board with a net, in percent of the engine's: the net already values length, and the search adds the reward on top.
 /// The best value depends on the board and on how large the net's outputs are: nets trained with softer labels want a smaller reward.
-/// With `t24mix` and `t22c25`, 20 beat 35 by 6 Elo on 11x11 and 90 beat 160 by 14 on 9x9; lower values are not yet tried.
-const EAT_PERCENT_11X11: i64 = 20;
-const EAT_PERCENT_9X9: i64 = 90;
+/// Sweeps on the `t25n9` and `t26big` nets: flat below 10 on 11x11 (0 and 5 about 5 Elo behind 10), and a flat top from 25 to 50 on 9x9
+/// (0 lost 15 against 50). So the bonus stays, at a small size.
+const EAT_PERCENT_11X11: i64 = 10;
+const EAT_PERCENT_9X9: i64 = 40;
 
 /// Dense numbers fed to the net.
 const N_SCALARS: usize = 12;
