@@ -19,7 +19,7 @@ dispatches the runs and pastes the summaries back.
 | `harness/` | the Rust program: `match` (play), `gen` (training data), `cost` (nodes and ns per node). `key=value` arguments, see `src/main.rs` |
 | `run.py` | runs `match` workers, and turns their `PAIR` lines into the summary tables |
 | `patches/` | variants that are more than a constant: `patches/<name>.patch` is the variant `<name>` |
-| `../crates/snake-ai/src/nn.rs`, `../crates/snake-ai/nets/` | the engine's eval on boards with a net, and the nets (`t27e` 11x11, `t28n9` 9x9). `prepare.py` swaps the nets for `nn@<tag>` |
+| `../crates/snake-ai/src/nn.rs`, `../crates/snake-ai/nets/` | the engine's eval on boards with a net, and the nets (`t27e` 11x11, `final9` 9x9). `prepare.py` swaps the nets for `nn@<tag>` |
 | `nn/train.py`, `fastcells.{py,c}` | the trainer. The features are defined in all of `nn.rs`, `train.py` and `fastcells.c`: change them together |
 | `nn/gen.py`, `resolve_data.py`, `datasets.txt` | data generation; names of data runs and their download |
 | `nn/rescore.py` | computes the hand eval of recorded positions again (`nn-train` does it before every training) |
@@ -127,6 +127,8 @@ Net training, Elo against `t5it2all` at depth 4 (all / 11x11 / 16x9), 2026-12; a
   +8.5 on 11x11. Not adopted: small, and every evaluation costs about twice as much.
 - Half of `t27e`'s positions (`--thin 0.5`): -21. On 11x11 more positions still help, and the full set is close to the runner's memory.
 - The committed trial nets were deleted when the net work wound down; git history has them. Tags above are `nn-exp` runs.
+- Longer training on the engine nets' data, against those nets: 12 epochs on 9x9 (`final9`) +10, adopted; 9 epochs on 11x11
+  (`final11`) +2 (-0.1 to +3.8), not adopted. The net work ended here (2026-12-30).
 
 Search and eval (Elo against the engine of that day):
 
