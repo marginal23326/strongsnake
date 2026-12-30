@@ -1,0 +1,19 @@
+diff --git a/crates/snake-ai/src/tt.rs b/crates/snake-ai/src/tt.rs
+index 01db3b7..da5fa66 100644
+--- a/crates/snake-ai/src/tt.rs
++++ b/crates/snake-ai/src/tt.rs
+@@ -141,12 +141,8 @@ impl TranspositionTable {
+         }
+         self.mask = size - 1;
+ 
+-        self.generation = self.generation.wrapping_add(1);
+-
+-        if self.generation == 0 {
+-            self.generation = 1;
+-            self.entries.fill(TtSlot::default());
+-        }
++        // Entries stay usable from one move to the next. An empty slot has generation 0, so it never matches.
++        self.generation = 1;
+     }
+ 
+     pub fn entries_for_hash_mb(hash_mb: usize) -> usize {
