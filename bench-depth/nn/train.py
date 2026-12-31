@@ -154,6 +154,15 @@ def data_name(path, root):
     return rel.split(os.sep)[0] if os.sep in rel else "."
 
 
+def count_records(path, itemsize):
+    """Records in a data file, without reading it: a .gz file (one member) ends with its unpacked size."""
+    if not path.endswith(".gz"):
+        return os.path.getsize(path) // itemsize
+    with open(path, "rb") as f:
+        f.seek(-4, os.SEEK_END)
+        return int.from_bytes(f.read(4), "little") // itemsize
+
+
 def load(paths, w, h, val_every, tree_keep=1.0, seed=1, subsample=1.0, max_pos=0, root="", counts=None, thin=1.0):
     """All the positions of the files (kept as `mem_dtype`: the cells packed), the number of the game each belongs to, and the records as they are
     in the files of the validation positions only (the test file needs those; in the order of the positions). A game's own records come first
@@ -498,6 +507,8 @@ def main():
     ap.add_argument("--unit-from", default="", help="where the output scale (eval units per logit) written into the net file comes from. By default the engine's net for this board (crates/snake-ai/nets): the eat reward is a fixed number of units, so its value only carries over between nets of one scale. A tag or a .bin file takes that net's scale; `fit` the one fitted on this data, which is also used for a board the engine has no net for. Training is unaffected")
     ap.add_argument("--certain", type=float, help="the most certain a teacher's score may make a target: its probability is cut off at this and at 1 minus this. Default 0.71 on 11x11, 0.75 on 9x9. The logit scale behind the probability is fitted on each data folder by itself, so this means the same whatever net labelled the data")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--positions", type=int, default=0, help="train on about this many positions: sets --subsample from the number of positions in the files (all of them if there are fewer). 0 = use --subsample")
+    ap.add_argument("--steps", type=int, default=0, help="train for about this many optimiser steps: sets --epochs (a whole number, at least 1) from the data size, so that nets on data of different sizes get the same amount of training. 0 = use --epochs")
     a_ = ap.parse_args()
     if a_.certain is None:
         a_.certain = 0.75 if a_.board == "9x9" else 0.71
@@ -512,6 +523,10 @@ def main():
     if not paths:
         sys.exit(f"no pos_{a_.board}_*.bin(.gz) files under {a_.data}")
     t0 = time.time()
+    if a_.positions:
+        total = sum(count_records(p, rec_dtype(n).itemsize) for p in paths)
+        a_.subsample = min(1.0, a_.positions / total)
+        print(f"--positions {a_.positions}: the files hold {total}, --subsample {a_.subsample:.4f}")
     counts = {}
     a, game, originals = load(paths, w, h, a_.val_every, a_.tree_keep, a_.seed, a_.subsample, root=a_.data, counts=counts, thin=a_.thin)
     leaf = (a["flags"] & 2) != 0
@@ -602,6 +617,9 @@ def main():
                     net.get_parameter(key).copy_(torch.from_numpy(np.ascontiguousarray(value)))
     opt = torch.optim.Adam(net.parameters(), lr=a_.lr)
     steps_per_epoch = max(1, (2 * len(tr_idx)) // a_.batch)
+    if a_.steps:
+        a_.epochs = max(1, round(a_.steps / steps_per_epoch))
+        print(f"--steps {a_.steps}: {a_.epochs} epochs of {steps_per_epoch} steps")
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a_.lr, total_steps=a_.epochs * steps_per_epoch, pct_start=0.1)
     bce = nn.functional.binary_cross_entropy_with_logits
 
