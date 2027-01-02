@@ -507,7 +507,8 @@ def main():
     ap.add_argument("--unit-from", default="", help="where the output scale (eval units per logit) written into the net file comes from. By default the engine's net for this board (crates/snake-ai/nets): the eat reward is a fixed number of units, so its value only carries over between nets of one scale. A tag or a .bin file takes that net's scale; `fit` the one fitted on this data, which is also used for a board the engine has no net for. Training is unaffected")
     ap.add_argument("--certain", type=float, help="the most certain a teacher's score may make a target: its probability is cut off at this and at 1 minus this. Default 0.71 on 11x11, 0.75 on 9x9. The logit scale behind the probability is fitted on each data folder by itself, so this means the same whatever net labelled the data")
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--positions", type=int, default=0, help="train on about this many positions: sets --subsample from the number of positions in the files (all of them if there are fewer). 0 = use --subsample")
+    ap.add_argument("--muon", type=float, default=0.0, help="train the weight matrices with Muon at this peak learning rate (the biases stay with Adam at --lr). 0 = Adam for everything")
+    ap.add_argument("--positions", type=int, default=0, help="sets --subsample so that about this many records are taken from the files (all if there are fewer). It counts before --tree-keep drops tree samples, so fewer positions than this are used. 0 = use --subsample")
     ap.add_argument("--steps", type=int, default=0, help="train for about this many optimiser steps: sets --epochs (a whole number, at least 1) from the data size, so that nets on data of different sizes get the same amount of training. 0 = use --epochs")
     a_ = ap.parse_args()
     if a_.certain is None:
@@ -615,12 +616,16 @@ def main():
             for key, value in start.items():
                 if "." in key:
                     net.get_parameter(key).copy_(torch.from_numpy(np.ascontiguousarray(value)))
-    opt = torch.optim.Adam(net.parameters(), lr=a_.lr)
+    if a_.muon:
+        matrices = [p for p in net.parameters() if p.ndim == 2]
+        opts = [torch.optim.Muon(matrices, lr=a_.muon, weight_decay=0.0), torch.optim.Adam([p for p in net.parameters() if p.ndim != 2], lr=a_.lr)]
+    else:
+        opts = [torch.optim.Adam(net.parameters(), lr=a_.lr)]
     steps_per_epoch = max(1, (2 * len(tr_idx)) // a_.batch)
     if a_.steps:
         a_.epochs = max(1, round(a_.steps / steps_per_epoch))
         print(f"--steps {a_.steps}: {a_.epochs} epochs of {steps_per_epoch} steps")
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a_.lr, total_steps=a_.epochs * steps_per_epoch, pct_start=0.1)
+    scheds = [torch.optim.lr_scheduler.OneCycleLR(o, max_lr=o.defaults["lr"], total_steps=a_.epochs * steps_per_epoch, pct_start=0.1) for o in opts]
     bce = nn.functional.binary_cross_entropy_with_logits
 
     def validate(model):
@@ -688,10 +693,10 @@ def main():
             target = lam * z + (1 - lam) * teach
             logit = net(x, sc)
             loss = bce(logit, target)
-            opt.zero_grad(set_to_none=True)
+            net.zero_grad(set_to_none=True)
             loss.backward()
-            opt.step()
-            sched.step()
+            for o in (*opts, *scheds):          # every optimiser steps before its schedule does
+                o.step()
             tot += float(loss.detach())
             done = epoch * steps_per_epoch + s + 1
             if done % 1000 == 0:
